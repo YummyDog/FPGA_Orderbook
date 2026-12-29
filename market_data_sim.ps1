@@ -21,9 +21,6 @@
     and for no other reason. The tests do not drive it, read it or check it:
     xgmii_txd and xgmii_txc are outputs nothing in the testbench looks at.
 
-
-    MEMORIES ARE NOT CLEARED BETWEEN TESTS
-
     One analyse, one elaborate, one run - all selected tests share a single
     simulation. Neither ram_sdp nor level_array resets its array (real block
     RAM has no reset on its contents), so elaboration is the only thing that
