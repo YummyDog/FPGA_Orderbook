@@ -1,3 +1,4 @@
+@@ -1,41 +1,34 @@
 # Low-Latency FPGA-Based Order Book
 
 A proof-of-concept order book for ASX market data, written in VHDL for an AMD/Xilinx Virtex-7. Built for my final year engineering thesis at the University of Technology Sydney.
@@ -21,6 +22,13 @@ Supported messages: Add (`A`), Executed (`E`), Replace (`U`) and Delete (`D`).
 - NVC and GTKWave for simulation
 - Python for test inputs, models and the software interface
 - Vivado for synthesis, implementation and debugging
+
+## Limitations
+
+- In hardware testing, some packets do not reach the parser. The cause is likely in the XGMII to AXI-Stream module.
+- Missed packets are not re-requested.
+- Best bid/ask and order book position are not output.
+- Price indexing assumes a maximum price of $100.
 
 ## Acknowledgements
 
