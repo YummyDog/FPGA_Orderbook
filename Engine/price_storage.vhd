@@ -1,20 +1,19 @@
 --------------------------------------------------------------------------------
--- price_storage
---
--- Aggregates the per-order mutation stream from order_book into per-price
--- resting quantity, one table per side, and publishes top of book.
---
--- Slave interface matches the order_book master bus directly.
---
--- VHDL-2008
+-- File        : price_storage.vhd
+-- Entity      : price_storage
+-- Description : Aggregates the per-order mutation stream from order_book into
+--               per-price resting quantity, one level table per side, and
+--               publishes top of book. Slave interface matches the order_book
+--               master bus directly.
+-- Notes       : IMPORTANT NOTES / possible improvements
+--               - SDP RAM limitation on a read and write to the same address in
+--                 the same cycle (address collision) - to be confirmed.
+--               - Logic is needed to capture the entire level when a second
+--                 replace message has the same price, as the new data is not
+--                 yet written into RAM.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
---------------------------------------------------------------------------------
--- IMPORTANT NOTES / possible improvements
---
--- -> SDP RAM limitations with read and write at the same address at the same time. (ADDRESS COLLISION) This will need to be confirmed at some point
---    Logic needs to be written to capture entire data if the second replcace message has the same price as the new data is not written into RAM just yet.
--- 
---------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -76,9 +75,9 @@ entity price_storage is
     m_ask_qty   : out std_logic_vector(31 downto 0) := (others => '0');
     m_valid     : out std_logic_vector(1 downto 0)  := (others => '0'); -- per side
     ----------------------------------------------------------------------------
-    -- timestanping
+    -- Timestamping
     ----------------------------------------------------------------------------
-    ts_op   : out t_book_op := OP_ADD; --timestamping op
+    ts_op   : out t_book_op := OP_ADD; -- timestamping op
     ts_side : out std_logic := '0'
   );
 end entity price_storage;
@@ -151,6 +150,9 @@ begin
           inserting <= '0';
         end if;
 
+        -- Logic for replace messages when the price is equal on both orders:
+        -- the level is saved internally and altered before writing to RAM, to
+        -- avoid an SDP address collision.
         if inserting = '1' and s_tvalid = '1' and s_price = price_r and s_side = side_r then
 
           if op_r = OP_DELETE then
@@ -159,7 +161,6 @@ begin
             lvl_r <= insert;
           end if;
           double <= '1';
-          -- Logic for replace messages for when price is equal on both orders -> level is saved internally and altered before writing to ram this is to avoid a sdp address collision
 
         elsif inserting = '1' then
           lvl_we    <= '1';
@@ -171,13 +172,13 @@ begin
             lvl_wdata_i <= insert;
           end if;
 
+          -- Timestamping logic
           if double = '1' then
             ts_op <= OP_REPLACE;
           else
             ts_op <= op_r;
           end if;
           ts_side <= side_r;
-          --timestamping logic
 
         else
           lvl_we <= '0';
@@ -187,6 +188,7 @@ begin
     end if;
   end process storage;
 
+  -- Read address set straight from inputs, combinationally
   lvl_raddr <= px_index(s_price);
 
   lvl_wdata <= lvl_wdata_i;
@@ -200,6 +202,5 @@ begin
   wqty   <= lvl_wdata_i(LVL_QTY_RANGE);
   wprice <= lvl_wdata_i(LVL_PRICE_RANGE);
   wside  <= lvl_wdata_i(64);
-  --read address set straight from inputs combinationally
 
 end architecture rtl;

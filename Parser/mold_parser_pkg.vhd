@@ -1,31 +1,15 @@
 --------------------------------------------------------------------------------
--- mold_parser_pkg
---
--- Field-bus layout for the MoldUDP64 stage of the market-data header parser
--- pipeline.
---
--- Mold fields are appended ABOVE everything received from upstream, so on
--- every bus from this stage onwards:
---
---     bits [129:0]                       Ethernet   (130 bits)
---     bits [293:130]                     IPv4       (164 bits)
---     bits [359:294]                     UDP        ( 66 bits)
---     bits [522:360]                     MoldUDP64  (163 bits)
---                                                   ----------
---                                        total       523 bits
---
--- All upstream accessors keep working unchanged on the wider bus, because no
--- earlier slice ever moves.
---
--- Byte order: multi-byte fields are stored in wire order, first byte on the
--- wire in the most significant position. session(79 downto 72) is the first
--- session byte; sequence_num is a big-endian 64-bit integer.
---
--- NOTE the first ITCH message length (bytes 62-63 untagged) is deliberately
--- NOT carried here. It is an ITCH framing field, and the ITCH parser sees the
--- same beat on its own AXI-Stream input.
---
--- VHDL-2008
+-- File        : mold_parser_pkg.vhd
+-- Package     : mold_parser_pkg
+-- Description : Field-bus layout (widths, offsets, accessors) for the
+--               MoldUDP64 stage of the header parser pipeline.
+-- Notes       : - Bus layout: [129:0] Ethernet, [293:130] IPv4, [359:294] UDP,
+--                 [522:360] MoldUDP64 (163 bits); 523 bits total.
+--               - Multi-byte fields are in wire order; sequence_num is a
+--                 big-endian 64-bit integer.
+--               - The first ITCH message length is not carried here (it is
+--                 ITCH framing, handled by itch_parser).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -38,8 +22,7 @@ use work.udp_parser_pkg.all;
 package mold_parser_pkg is
 
   ------------------------------------------------------------------------------
-  -- Field widths. The MoldUDP64 downstream header is exactly 160 bits and
-  -- every bit is carried, plus 3 informational status bits.
+  -- Field widths (full 160-bit downstream header + 3 status bits)
   ------------------------------------------------------------------------------
   constant C_MOLD_SESSION_W : natural := 80;   -- 10 ASCII bytes
   constant C_MOLD_SEQNUM_W  : natural := 64;   -- big-endian, first message

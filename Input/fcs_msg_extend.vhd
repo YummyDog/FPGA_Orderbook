@@ -1,12 +1,17 @@
 --------------------------------------------------------------------------------
--- Stretches crc_complete / fcs_true / fcs_false to msg_count cycles in the
--- core clock domain. The FCS result (from the 312.5 MHz domain) and
--- msg_count_valid (core domain) are paired in arrival order, one of each per
--- packet; whichever arrives first is held until the other arrives.
--- Consecutive results may run back-to-back with no low cycle between them.
--- pair_err pulses if a second result or count arrives while one is still
--- waiting for its partner (the newer one is discarded).
+-- File        : fcs_msg_extend.vhd
+-- Entity      : fcs_msg_extend
+-- Description : Dual-clock FCS result extender. Crosses the FCS result from the
+--               312.5 MHz domain (via fcs_cdc) and stretches crc_complete /
+--               fcs_true / fcs_false to msg_count cycles in the core domain.
+-- Notes       : - Result and count are paired in arrival order; whichever
+--                 arrives first is held until its partner arrives.
+--               - pair_err pulses if a second result or count arrives while one
+--                 is still waiting (the newer one is discarded).
+--               - Superseded by fcs_msg_extend_sync in the current design.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;

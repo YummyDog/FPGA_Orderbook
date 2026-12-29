@@ -1,35 +1,17 @@
 --------------------------------------------------------------------------------
--- order_book_pkg
---
--- Shared types and the message decode for the ASX ITCH order book engine.
---
--- decode_book_msg takes one framed ITCH message and its type byte and returns
--- a normalised command. All ITCH-specific knowledge - byte offsets, field
--- widths, and the semantic overloads - lives here and nowhere else downstream.
---
--- Semantic normalisation applied:
---
---   * QUANTITY is absolute on A/F/U but an executed DELTA on E/C. The op
---     field tells downstream which. Narrowed 64 -> 32 bits with saturation;
---     qty_ovf flags the (not expected) case of a real value exceeding 32 bits.
---
---   * PRICE is the order's book price on A/F/U. On C it is the TRADE price
---     (spec 2.6.2.2 - executions at a price differing from the display price,
---     i.e. auction crossings) and must NOT reach the book: px_valid is held
---     low on every EXEC so the resting price can only come from the order
---     table. E carries no price field at all.
---
---   * EXCHANGE ORDER TYPE exists only on A/F/U, so undisc and implied must be
---     captured at add/replace time and stored in the order record. They are
---     unrecoverable at execution time.
---
---   * SIDE is an ASCII byte. Anything other than 'B' or 'S' sets side_ok low.
---     (P carries a literal blank for Centre Point, but P is not decoded here.)
---
--- Byte layouts are from the ASX Trade ITCH Message Specification and match
--- decode_msg in itch_parser_pkg. If the spec is revised, both must change.
---
--- VHDL-2008
+-- File        : order_book_pkg.vhd
+-- Package     : order_book_pkg
+-- Description : Shared types and the ITCH message decode for the order book
+--               engine. decode_book_msg turns one framed message into a
+--               normalised command; all ITCH byte offsets live here.
+-- Notes       : - Quantity is absolute on A/F/U, an executed delta on E/C;
+--                 narrowed to 32 bits with saturation (qty_ovf).
+--               - px_valid is low on every EXEC (C carries the trade price,
+--                 E no price).
+--               - undisc / implied exist only on A/F/U and must be stored.
+--               - side_ok is low for any side byte other than 'B' / 'S'.
+--               - Layouts must match decode_msg in itch_parser_pkg.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -109,13 +91,13 @@ package order_book_pkg is
   -- Helpers
   ------------------------------------------------------------------------------
 
-  -- Byte i of a message buffer. Matches mb() in itch_parser_pkg: byte 0 is the
-  -- least significant byte of the vector.
+  -- Byte i of a message buffer (byte 0 = LSB; matches mb() in
+  -- itch_parser_pkg)
   function msg_byte (msg : std_logic_vector; i : natural)
     return std_logic_vector;
 
-  -- True for the six book-affecting types. P (Trade) is deliberately excluded:
-  -- trade messages do not alter the displayed book (spec 2.7).
+  -- True for the six book-affecting types (P excluded: trades do not alter
+  -- the displayed book, spec 2.7)
   function is_book_msg (t : std_logic_vector(7 downto 0)) return boolean;
 
   function decode_book_msg (msg : std_logic_vector;
@@ -128,6 +110,8 @@ end package order_book_pkg;
 package body order_book_pkg is
 
   ------------------------------------------------------------------------------
+  -- Message byte accessor
+  ------------------------------------------------------------------------------
   function msg_byte (msg : std_logic_vector; i : natural)
     return std_logic_vector is
     alias m : std_logic_vector(msg'length-1 downto 0) is msg;
@@ -136,6 +120,8 @@ package body order_book_pkg is
   end function;
 
   ------------------------------------------------------------------------------
+  -- Book-affecting type check
+  ------------------------------------------------------------------------------
   function is_book_msg (t : std_logic_vector(7 downto 0)) return boolean is
   begin
     return t = C_TYPE_A or t = C_TYPE_F or t = C_TYPE_E or
@@ -143,8 +129,7 @@ package body order_book_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Big-endian field assembly. ITCH numeric fields are most significant byte
-  -- first on the wire, so the lowest byte index becomes the high bits.
+  -- Big-endian field assembly (lowest byte index -> high bits)
   ------------------------------------------------------------------------------
   function be32 (msg : std_logic_vector; i : natural)
     return std_logic_vector is
@@ -183,8 +168,7 @@ package body order_book_pkg is
   end procedure;
 
   ------------------------------------------------------------------------------
-  -- Narrow the 64-bit wire quantity to 32 bits, saturating rather than
-  -- truncating so an out-of-range value cannot silently become a small one.
+  -- Narrow the 64-bit wire quantity to 32 bits, saturating
   ------------------------------------------------------------------------------
   procedure narrow_qty (q    : in  std_logic_vector(63 downto 0);
                         qty  : out unsigned(31 downto 0);
@@ -275,9 +259,8 @@ package body order_book_pkg is
       --------------------------------------------------------------------------
       -- E / C : Order Executed. Quantity is a DELTA to subtract.
       --
-      -- px_valid stays low for both. E has no price field; C's price is the
-      -- trade price, not the resting price. The resting price must be read
-      -- from the order table.
+      -- px_valid stays low: E has no price and C's price is the trade price;
+      -- the resting price comes from the order table.
       --------------------------------------------------------------------------
       when C_TYPE_E | C_TYPE_C =>
         c.valid    := '1';

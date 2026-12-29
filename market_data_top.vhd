@@ -1,28 +1,16 @@
 --------------------------------------------------------------------------------
--- market_data_top
---
--- Final top: XGMII in, order book out, timestamp events out on XGMII.
---
---   input_top -> fullparser -> order_book_engine_top -> tx_top
---
--- input_top holds the XGMII-to-AXI-Stream converter, the FCS checker and the
--- pulse extender. The raw XGMII bus feeds the converter and the checker in
--- parallel; the converter strips preamble and SFD and hands the frame, FCS
--- included, to the parser chain.
---
--- The FCS result is stretched to the packet's MoldUDP64 message count, which
--- comes back out of fullparser's mold stage, and lands in order_fifo where it
--- is registered and nothing more. That flop exists so the path can be timed.
---
--- tx_top frames each timestamp event the engine produces as one UDP/IPv4/
--- Ethernet frame and drives it out on xgmii_txd / xgmii_txc. The event stream
--- is a valid/ready link: the transmitter is busy for a whole frame per event,
--- and the engine's event FIFO holds the rest. Nothing on the transmit side
--- pushes back into the book.
---
--- Single clock. No CDC anywhere - the transmit XGMII is on clk as well.
---
--- VHDL-2008
+-- File        : market_data_top.vhd
+-- Entity      : market_data_top
+-- Description : Design top. XGMII in, top-of-book out, timestamp events out on
+--               XGMII:
+--                 input_top -> fullparser -> order_book_engine_top -> tx_top
+-- Notes       : - input_top converts XGMII to AXI-Stream and checks the FCS in
+--                 parallel; the FCS result is stretched to the MoldUDP64
+--                 message count and registered in order_fifo.
+--               - Event stream to tx_top is valid/ready; the engine's event
+--                 FIFO absorbs back-pressure, nothing pushes back into the book.
+--               - Single clock, no CDC (transmit XGMII is on clk as well).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -70,7 +58,9 @@ entity market_data_top is
     ----------------------------------------------------------------------------
     base_price       : in    std_logic_vector(31 downto 0);
 
-    --FOR TESTING
+    ----------------------------------------------------------------------------
+    -- Test
+    ----------------------------------------------------------------------------
     test_number : in std_logic_vector(4 downto 0);
 
     ----------------------------------------------------------------------------
@@ -141,12 +131,8 @@ architecture rtl of market_data_top is
   signal fcs_false_i    : std_logic;
 
   ------------------------------------------------------------------------------
-  -- engine -> tx_top : timestamp event stream
-  --
-  -- payload (MSB first): event_type(2) op(2) data(64) side(1) ts(18)
-  --
-  -- 87 bits, the event FIFO's own width. tx_top takes C_PAYLOAD_BITS from
-  -- order_tx_pkg, so a mismatch between the two stops elaboration here.
+  -- engine -> tx_top : timestamp event stream (87 bits, MSB first)
+  --   event_type(2) op(2) data(64) side(1) ts(18)
   ------------------------------------------------------------------------------
   signal ev_valid_i   : std_logic;
   signal ev_ready_i   : std_logic;

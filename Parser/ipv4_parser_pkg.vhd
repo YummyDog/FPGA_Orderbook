@@ -1,23 +1,12 @@
 --------------------------------------------------------------------------------
--- ipv4_parser_pkg
---
--- Field-bus layout for the IPv4 stage of the market-data header parser
--- pipeline.
---
--- The IPv4 fields are appended ABOVE the Ethernet fields received from
--- upstream, so on every bus in the chain:
---
---     bits [C_ETH_FIELDS_W-1 : 0]                    Ethernet   (130 bits)
---     bits [C_IPV4_BUS_W-1 : C_IPV4_BASE]            IPv4       (164 bits)
---
--- Ethernet accessors from eth_parser_pkg keep working unchanged on the wider
--- bus, because the Ethernet slice never moves.
---
--- Byte order: all multi-byte fields are stored in wire order, first byte on
--- the wire in the most significant position. src_ip(31 downto 24) is the
--- first byte of the source address.
---
--- VHDL-2008
+-- File        : ipv4_parser_pkg.vhd
+-- Package     : ipv4_parser_pkg
+-- Description : Field-bus layout (widths, offsets, accessors) for the IPv4
+--               stage of the header parser pipeline.
+-- Notes       : - Bus layout: [C_ETH_FIELDS_W-1:0] Ethernet (130 bits),
+--                 [C_IPV4_BUS_W-1:C_IPV4_BASE] IPv4 (164 bits).
+--               - Multi-byte fields are in wire order (first byte in the MSBs).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -28,8 +17,7 @@ use work.eth_parser_pkg.all;
 package ipv4_parser_pkg is
 
   ------------------------------------------------------------------------------
-  -- Field widths. The IPv4 header is exactly 160 bits and every bit of it is
-  -- carried, plus 4 informational status bits.
+  -- Field widths (full 160-bit header + 4 status bits)
   ------------------------------------------------------------------------------
   constant C_IP_VERSION_W      : natural := 4;
   constant C_IP_IHL_W          : natural := 4;

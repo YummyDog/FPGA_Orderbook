@@ -1,35 +1,20 @@
 --------------------------------------------------------------------------------
--- 64-bit XGMII to AXI4-Stream. Strips the first beat (preamble + SFD) and
--- presents the rest of the frame as a packet.
---
--- G_STRIP_FCS = false : the 4 FCS bytes are kept on the end of the packet.
--- G_STRIP_FCS = true  : the 4 FCS bytes are removed; tlast and tkeep mark the
---                       last byte BEFORE the FCS. Any downstream CRC checker
---                       that needs those bytes will then see none.
---
--- How the strip works. /T/ in lane t means the current word carries t data
--- bytes. Together with the held beat (always 8 bytes) the frame tail is
--- 8 + t bytes, and the FCS is its last 4:
---
---   t = 5..7   current word keeps t - 4 bytes; held beat goes out whole
---   t = 0..4   current word is all FCS and is dropped; the held beat
---              becomes the last beat with 4 + t bytes (t = 4 -> all 8)
---
--- No extra latency and no extra pipeline stage: the held beat already
--- exists to place tlast, and the trim only changes its tkeep.
---
--- Assumes /S/ is always in lane 0, so preamble and SFD occupy exactly the
--- first beat and the payload is 8-byte aligned.
---
--- The data path holds one beat so tlast can be placed on the correct beat when
--- /T/ lands in lane 0. tdata appears 3 cycles after its word was on the XGMII
--- bus. tready is monitored but cannot stall anything; overflow pulses if a beat
--- is presented while tready is low.
---
--- tuser(0) on the last beat flags a bad frame: bad preamble/SFD, a control
--- character before /T/, or a frame closed by a new /S/ or by loss of data.
--- The FCS is not checked here.
+-- File        : xgmii64_to_axis.vhd
+-- Entity      : xgmii64_to_axis
+-- Description : 64-bit XGMII to AXI4-Stream. Strips the preamble/SFD beat and
+--               presents the rest of the frame as a packet, optionally with
+--               the 4 FCS bytes removed (G_STRIP_FCS).
+-- Notes       : - Assumes /S/ in lane 0 (payload is 8-byte aligned).
+--               - One beat is held to place tlast; tdata appears 3 cycles after
+--                 its XGMII word. FCS strip adds no latency.
+--               - tready is monitored only; overflow pulses if a beat is
+--                 presented while tready is low.
+--               - tuser(0) on the last beat flags a bad frame (bad preamble/SFD,
+--                 control before /T/, frame closed by /S/ or data loss). The
+--                 FCS is not checked here.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -103,6 +88,7 @@ architecture rtl of xgmii64_to_axis is
   signal h_last   : std_logic := '0';
   signal h_err    : std_logic := '0';
 
+  -- Output register
   signal o_v    : std_logic := '0';
   signal o_d    : std_logic_vector(63 downto 0) := (others => '0');
   signal o_keep : std_logic_vector(7 downto 0) := (others => '0');
@@ -111,6 +97,8 @@ architecture rtl of xgmii64_to_axis is
 
 begin
 
+  ------------------------------------------------------------------------------
+  -- Stage 0: register input, decode /S/, /T/ lane and preamble
   ------------------------------------------------------------------------------
   stage0 : process(clk)
     variable is_t      : std_logic_vector(7 downto 0);
@@ -157,6 +145,8 @@ begin
     end if;
   end process;
 
+  ------------------------------------------------------------------------------
+  -- Stage 1: hold one beat, place tlast/tkeep, trim FCS
   ------------------------------------------------------------------------------
   stage1 : process(clk)
     variable push, force_last, err_now : std_logic;

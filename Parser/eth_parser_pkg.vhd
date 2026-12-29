@@ -1,18 +1,12 @@
 --------------------------------------------------------------------------------
--- eth_parser_pkg
---
--- Field-bus layout for the Ethernet stage of the market-data header parser
--- pipeline.
---
--- The field bus is a flat std_logic_vector. Each parser stage appends its own
--- fields ABOVE the fields it received from upstream, so the Ethernet slice
--- always occupies bits [C_ETH_FIELDS_W-1 : 0] of every bus in the chain.
---
--- Byte order: all multi-byte fields are stored in wire order, first byte on
--- the wire in the most significant position. dst_mac(47 downto 40) is the
--- first byte of the frame.
---
--- VHDL-2008
+-- File        : eth_parser_pkg.vhd
+-- Package     : eth_parser_pkg
+-- Description : Field-bus layout (widths, offsets, accessors) for the Ethernet
+--               stage of the header parser pipeline.
+-- Notes       : - Each stage appends its fields above upstream fields, so the
+--                 Ethernet slice is always bits [C_ETH_FIELDS_W-1:0].
+--               - Multi-byte fields are in wire order (first byte in the MSBs).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -43,8 +37,7 @@ package eth_parser_pkg is
   constant C_ETH_FIELDS_W    : natural := C_ETH_TRUNC_LO + C_ETH_TRUNC_W;        -- 130
 
   ------------------------------------------------------------------------------
-  -- Accessors. Use these from the testbench and from downstream stages rather
-  -- than hard-coded slices, so the layout can move without breaking callers.
+  -- Accessors (use instead of hard-coded slices)
   ------------------------------------------------------------------------------
   function eth_dst_mac       (f : std_logic_vector) return std_logic_vector;
   function eth_src_mac       (f : std_logic_vector) return std_logic_vector;

@@ -1,32 +1,14 @@
 --------------------------------------------------------------------------------
--- threeparserpipline
---
--- Top-level wrapper chaining the first three parser stages:
---
---     eth_parser  ->  ipv4_parser  ->  udp_parser
---
--- AXI-Stream in, AXI-Stream out, plus the accumulated flat field bus:
---
---     bits [129:0]     Ethernet   (130 bits)
---     bits [293:130]   IPv4       (164 bits)
---     bits [359:294]   UDP        ( 66 bits)
---                                 ----------
---                                  360 bits
---
--- Latency: 3 cycles, one register stage per module, on BOTH the data path
--- and the field bus. That is what keeps the two aligned - m_fields_valid
--- coincides with the output beat that completed the UDP header.
---
--- Throughput: one 8-byte beat per cycle end to end. No buffering anywhere.
--- s_axis_tready is tied high by every stage.
---
--- The per-stage fields_valid pulses are brought out for verification. NOTE
--- they are NOT time-aligned with m_axis: eth_fields_valid fires two cycles
--- before the beat it describes reaches m_axis, because it originates two
--- register stages upstream. Only udp_fields_valid (= m_fields_valid) is
--- aligned with the output beat.
---
--- VHDL-2008
+-- File        : threeparserpipline.vhd
+-- Entity      : threeparserpipline
+-- Description : Wrapper chaining the first three parser stages
+--               (eth_parser -> ipv4_parser -> udp_parser): AXI-Stream in/out
+--               plus the accumulated 360-bit field bus.
+-- Notes       : - Latency 3 cycles on both data path and field bus, so
+--                 m_fields_valid aligns with the beat completing the UDP header.
+--               - Per-stage fields_valid taps are for verification and are not
+--                 time-aligned with m_axis (only udp_fields_valid is).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -44,25 +26,33 @@ entity threeparserpipline is
     clk    : in  std_logic;
     resetn : in  std_logic;                        -- synchronous, active low
 
-    -- AXI-Stream slave -------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream slave
+    ----------------------------------------------------------------------------
     s_axis_tdata  : in  std_logic_vector(63 downto 0);
     s_axis_tkeep  : in  std_logic_vector(7 downto 0);
     s_axis_tvalid : in  std_logic;
     s_axis_tready : out std_logic;                 -- tied high, never stalls
     s_axis_tlast  : in  std_logic;
 
-    -- AXI-Stream master ------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream master
+    ----------------------------------------------------------------------------
     m_axis_tdata  : out std_logic_vector(63 downto 0);
     m_axis_tkeep  : out std_logic_vector(7 downto 0);
     m_axis_tvalid : out std_logic;
     m_axis_tready : in  std_logic;                 -- UNUSED, parsers never stall
     m_axis_tlast  : out std_logic;
 
-    -- Accumulated field bus --------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Accumulated field bus
+    ----------------------------------------------------------------------------
     m_fields       : out std_logic_vector(C_UDP_BUS_W-1 downto 0);
     m_fields_valid : out std_logic;                -- = udp_fields_valid
 
-    -- Per-stage completion pulses, for verification --------------------------
+    ----------------------------------------------------------------------------
+    -- Per-stage completion pulses, for verification
+    ----------------------------------------------------------------------------
     eth_fields_valid  : out std_logic;
     ipv4_fields_valid : out std_logic;
     udp_fields_valid  : out std_logic

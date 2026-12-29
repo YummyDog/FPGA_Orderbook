@@ -1,22 +1,15 @@
 --------------------------------------------------------------------------------
--- itch_parser_pkg
---
--- Output definitions for the ASX ITCH parser (stage 5).
---
--- This stage BREAKS the common skeleton: it emits N events per packet, one
--- per message, rather than one field bus alongside tlast. The accumulated
--- 523-bit upstream bus is re-presented with every event so a downstream
--- checker still sees the full Ethernet/IPv4/UDP/Mold context per message.
---
--- msg_fields is a 512-bit union of the seven order-book message types
--- (A F E C U D P). Reference data (R, M, L) and the state/event types
--- (S, O, Z) are reported by type and length only - decoding them would push
--- the union past 2000 bits for start-of-day data that is not latency
--- critical, and the AXI-Stream passthrough still carries their bytes.
---
--- Field lengths are from the ASX Trade ITCH Specification v3.4 (May 2026).
---
--- VHDL-2008
+-- File        : itch_parser_pkg.vhd
+-- Package     : itch_parser_pkg
+-- Description : Output definitions and fixed-offset decode helpers for the ASX
+--               ITCH parser (stage 5): msg_fields / msg_status layouts, message
+--               type codes, spec lengths and accessors.
+-- Notes       : - msg_fields is a 512-bit union of the order-book types
+--                 A F E C U D P. R M L S O Z are reported by type and length
+--                 only (bytes still pass through on AXI-Stream).
+--               - Field lengths per ASX Trade ITCH Specification v3.4
+--                 (May 2026).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -33,11 +26,8 @@ package itch_parser_pkg is
   constant C_ITCH_PKT_W : natural := C_MOLD_BUS_W;                 -- 523
 
   ------------------------------------------------------------------------------
-  -- Message assembly buffer.
-  --
-  -- 64 bytes. The largest DECODED message is C at 58 bytes; R (113) and
-  -- M (261) are framed and counted but never assembled, so the buffer does
-  -- not need to hold them.
+  -- Message assembly buffer: 64 bytes (largest decoded message is C at 58;
+  -- R and M are framed and counted but never assembled)
   ------------------------------------------------------------------------------
   constant C_MSG_BUF_BYTES : natural := 64;
   constant C_MSG_BUF_W     : natural := C_MSG_BUF_BYTES * 8;       -- 512
@@ -152,11 +142,8 @@ package body itch_parser_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Fixed-offset decode.
-  --
-  -- Once framing has located a message, every field sits at a compile-time
-  -- offset relative to its start - the same problem the four header parsers
-  -- already solve. All the difficulty is upstream in the framing.
+  -- Fixed-offset decode: once framing has located a message, every field
+  -- sits at a compile-time offset from its start.
   ------------------------------------------------------------------------------
   function decode_msg (buf : std_logic_vector;
                        t   : std_logic_vector(7 downto 0))

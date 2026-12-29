@@ -1,57 +1,19 @@
 --------------------------------------------------------------------------------
--- ipv4_parser
---
--- Stage 2 of the market-data header parser pipeline.
---
---   AXI-Stream slave in  -> AXI-Stream master out (one register stage, data
---                           unmodified)
---   Field bus in  (Ethernet, C_ETH_FIELDS_W bits)
---   Field bus out (Ethernet + IPv4, C_IPV4_BUS_W bits)
---
--- Throughput: exactly one 8-byte beat per cycle. No buffering, no elastic
--- storage, no multi-cycle processing of any beat. s_axis_tready is tied high.
---
--- VLAN
---   Two parallel fixed-offset extraction paths, selected by vlan_present from
---   the upstream field bus. No barrel shifter, no extra cycle.
---
---   vlan_present is safe to use combinationally here: eth_parser registers it
---   at its beat 1, and the data path picks up exactly one register stage per
---   module, so vlan_present and the beat it describes arrive together.
---
--- Beat map, untagged (IPv4 starts at byte 14)
---   beat 1  byte 14      ver/IHL       byte 15      DSCP/ECN
---   beat 2  bytes 16-17  total length  bytes 18-19  identification
---           bytes 20-21  flags/frag    byte  22     TTL
---           byte  23     protocol
---   beat 3  bytes 24-25  checksum      bytes 26-29  src IP
---           bytes 30-31  dst IP[31:16]
---   beat 4  bytes 32-33  dst IP[15:0]
---
--- Beat map, single 802.1Q tag (IPv4 starts at byte 18, +4 on every offset)
---   beat 2  byte 18      ver/IHL       byte 19      DSCP/ECN
---           bytes 20-21  total length  bytes 22-23  identification
---   beat 3  bytes 24-25  flags/frag    byte  26     TTL
---           byte  27     protocol      bytes 28-29  checksum
---           bytes 30-31  src IP[31:16]
---   beat 4  bytes 32-33  src IP[15:0]  bytes 34-37  dst IP
---
--- Both cases complete on beat 4, so the fields_valid pulse position does not
--- depend on the tag. Only the lane selections differ.
---
--- IPv4 options: NOT SUPPORTED. IHL is checked and ihl_invalid exposed as an
--- informational bit, but parsing continues on the IHL=5 assumption. Nothing
--- downstream of this module is shifted by a non-5 IHL.
---
--- Error policy: informational only. Nothing is dropped, stalled, gated or
--- modified on the data path.
---
--- VHDL-2008
---------------------------------------------------------------------------------
---NOTES
-
--- Vlan present and hdr truncated bits from eth parser casues entire field vectors nibbles to be skewed - MAY NEED TO BE ACCOUNTED FOR
-
+-- File        : ipv4_parser.vhd
+-- Entity      : ipv4_parser
+-- Description : Parser stage 2. Extracts the 20-byte IPv4 header onto the field
+--               bus (appended above the Ethernet fields) while passing the
+--               AXI-Stream data through one register stage, unmodified.
+-- Notes       : - One 8-byte beat per cycle; s_axis_tready tied high.
+--               - Untagged and VLAN-tagged layouts use two fixed-offset paths
+--                 selected by vlan_present; both complete on beat 4.
+--               - IPv4 options are not supported; a non-5 IHL is flagged
+--                 (ihl_invalid) and parsing continues assuming IHL = 5.
+--               - Errors are informational only.
+--               - TODO: vlan_present / hdr_truncated bits from eth_parser skew
+--                 the nibble alignment of the whole field vector - may need to
+--                 be accounted for.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -66,21 +28,27 @@ entity ipv4_parser is
     clk    : in  std_logic;
     resetn : in  std_logic;                        -- synchronous, active low
 
-    -- AXI-Stream slave -------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream slave
+    ----------------------------------------------------------------------------
     s_axis_tdata   : in  std_logic_vector(63 downto 0);
     s_axis_tkeep   : in  std_logic_vector(7 downto 0);
     s_axis_tvalid  : in  std_logic;
     s_axis_tready  : out std_logic;                -- tied high, never stalls
     s_axis_tlast   : in  std_logic;
 
-    -- AXI-Stream master ------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream master
+    ----------------------------------------------------------------------------
     m_axis_tdata   : out std_logic_vector(63 downto 0);
     m_axis_tkeep   : out std_logic_vector(7 downto 0);
     m_axis_tvalid  : out std_logic;
     m_axis_tready  : in  std_logic;                -- UNUSED, parsers never stall
     m_axis_tlast   : out std_logic;
 
-    -- Field bus --------------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Field bus
+    ----------------------------------------------------------------------------
     s_fields       : in  std_logic_vector(C_ETH_FIELDS_W-1 downto 0);
     m_fields       : out std_logic_vector(C_IPV4_BUS_W-1 downto 0);
     m_fields_valid : out std_logic                 -- 1-cycle pulse on complete
@@ -136,12 +104,7 @@ architecture rtl of ipv4_parser is
   signal tlast_r  : std_logic;
 
   ------------------------------------------------------------------------------
-  -- The 164-bit IPv4-only field vector.
-  --
-  -- Internal signal, deliberately NOT a port: it exists so the module can be
-  -- verified standalone without unpacking the chained bus. It is driven purely
-  -- by registers, so it carries no combinational delay of its own.
-  --
+  -- 164-bit IPv4-only field vector (internal, for standalone verification).
   -- Identical to m_fields(C_IPV4_BUS_W-1 downto C_IPV4_BASE).
   ------------------------------------------------------------------------------
   signal ipv4_fields : std_logic_vector(C_IPV4_FIELDS_W-1 downto 0);
@@ -159,8 +122,7 @@ begin
   vlan_c <= eth_vlan_present(s_fields);
 
   ------------------------------------------------------------------------------
-  -- Data path and upstream field bus: one register stage each, so the two
-  -- advance in lockstep through the whole chain.
+  -- Data path and upstream field bus: one register stage each (lockstep)
   ------------------------------------------------------------------------------
   p_datapath : process (clk)
   begin
@@ -307,16 +269,9 @@ begin
           end case;
 
           ----------------------------------------------------------------------
-          -- Completion and truncation
-          --
-          -- The header needs beats 0..4. A tlast BEFORE beat 4 means it never
-          -- completed: flag it, pulse anyway so downstream still gets a
-          -- "bus has settled" edge, and forward the data untouched.
-          --
-          -- The beat_cnt < 4 guard is essential. beat_cnt saturates at 5, so
-          -- without it every normal packet's tlast would fire this branch,
-          -- producing a spurious second pulse and falsely setting
-          -- hdr_trunc_r on a complete header.
+          -- Completion and truncation. tlast before beat 4 flags truncation
+          -- and still pulses fields_valid. The beat_cnt < 4 guard stops a
+          -- normal packet's tlast (beat_cnt saturated) from re-firing.
           ----------------------------------------------------------------------
           if beat_cnt = 4 then
             fields_valid_r <= '1';

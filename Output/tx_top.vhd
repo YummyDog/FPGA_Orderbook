@@ -1,30 +1,14 @@
 --------------------------------------------------------------------------------
--- tx_top
---
--- Top for the transmit side: one UDP/IPv4/Ethernet frame per timestamp event,
--- driven out on 64-bit XGMII.
---
---   time_event_fifo (in the engine) -> order_tx_xgmii -> XGMII to the PCS
---
--- Nothing but wiring lives here. The frame contents - addresses, ports, payload
--- width - are in order_tx_pkg.
---
--- The slave port is the event FIFO's master side, taken as it comes:
---
---   s_payload (MSB first): event_type(2) op(2) data(64) side(1) ts(18)
---
--- Its width is C_PAYLOAD_BITS from order_tx_pkg. If that and the event FIFO's
--- m_payload ever disagree, the port map in market_data_top fails to elaborate,
--- which is the intended check.
---
--- order_tx_xgmii takes an active-high synchronous reset; the rest of the design
--- is active low, so it is inverted here and nowhere else.
---
--- One frame occupies the transmitter for 10 + G_IPG_WORDS cycles, and s_ready
--- is low for all of them. The event FIFO upstream has to absorb whatever
--- arrives in that time.
---
--- VHDL-2008
+-- File        : tx_top.vhd
+-- Entity      : tx_top
+-- Description : Transmit-side top (wiring only). Sends one UDP/IPv4/Ethernet
+--               frame per timestamp event out on 64-bit XGMII:
+--                 time_event_fifo -> order_tx_xgmii -> XGMII to the PCS
+-- Notes       : - s_payload (MSB first): event_type(2) op(2) data(64) side(1)
+--                 ts(18); width is C_PAYLOAD_BITS from order_tx_pkg.
+--               - Inverts resetn to the active-high reset of order_tx_xgmii.
+--               - Each frame holds s_ready low for 10 + G_IPG_WORDS cycles.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;

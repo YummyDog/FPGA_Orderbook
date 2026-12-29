@@ -1,43 +1,15 @@
 --------------------------------------------------------------------------------
--- udp_parser
---
--- Stage 3 of the market-data header parser pipeline.
---
---   AXI-Stream slave in  -> AXI-Stream master out (one register stage, data
---                           unmodified)
---   Field bus in  (Ethernet + IPv4, C_IPV4_BUS_W bits)
---   Field bus out (Ethernet + IPv4 + UDP, C_UDP_BUS_W bits)
---
--- Throughput: exactly one 8-byte beat per cycle. No buffering, no elastic
--- storage, no multi-cycle processing of any beat. s_axis_tready is tied high.
---
--- VLAN
---   Two parallel fixed-offset extraction paths, selected by vlan_present from
---   the upstream field bus. No barrel shifter, no extra cycle.
---
--- Beat map, untagged (UDP starts at byte 34)
---   beat 4  bytes 34-35  src port      bytes 36-37  dst port
---           bytes 38-39  length
---   beat 5  bytes 40-41  checksum
---
--- Beat map, single 802.1Q tag (UDP starts at byte 38, +4 on every offset)
---   beat 4  bytes 38-39  src port
---   beat 5  bytes 40-41  dst port      bytes 42-43  length
---           bytes 44-45  checksum
---
--- Both cases complete on beat 5, so the fields_valid pulse position does not
--- depend on the tag. No field straddles a beat in either case.
---
--- IPv4 options
---   These offsets assume IHL=5. If IHL>5 the UDP header sits (IHL-5)*4 bytes
---   further on and this module will latch the wrong bytes. ihl_invalid is
---   already exposed on the field bus by ipv4_parser; per the error policy
---   nothing is gated here and the downstream checker decides.
---
--- Error policy: informational only. Nothing is dropped, stalled, gated or
--- modified on the data path.
---
--- VHDL-2008
+-- File        : udp_parser.vhd
+-- Entity      : udp_parser
+-- Description : Parser stage 3. Extracts the 8-byte UDP header onto the field
+--               bus (appended above Ethernet + IPv4) while passing the
+--               AXI-Stream data through one register stage, unmodified.
+-- Notes       : - One 8-byte beat per cycle; s_axis_tready tied high.
+--               - Untagged and VLAN-tagged layouts use two fixed-offset paths
+--                 selected by vlan_present; both complete on beat 5.
+--               - Offsets assume IHL = 5 (see ihl_invalid from ipv4_parser).
+--               - Errors are informational only.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -53,21 +25,27 @@ entity udp_parser is
     clk    : in  std_logic;
     resetn : in  std_logic;                        -- synchronous, active low
 
-    -- AXI-Stream slave -------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream slave
+    ----------------------------------------------------------------------------
     s_axis_tdata   : in  std_logic_vector(63 downto 0);
     s_axis_tkeep   : in  std_logic_vector(7 downto 0);
     s_axis_tvalid  : in  std_logic;
     s_axis_tready  : out std_logic;                -- tied high, never stalls
     s_axis_tlast   : in  std_logic;
 
-    -- AXI-Stream master ------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream master
+    ----------------------------------------------------------------------------
     m_axis_tdata   : out std_logic_vector(63 downto 0);
     m_axis_tkeep   : out std_logic_vector(7 downto 0);
     m_axis_tvalid  : out std_logic;
     m_axis_tready  : in  std_logic;                -- UNUSED, parsers never stall
     m_axis_tlast   : out std_logic;
 
-    -- Field bus --------------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Field bus
+    ----------------------------------------------------------------------------
     s_fields       : in  std_logic_vector(C_IPV4_BUS_W-1 downto 0);
     m_fields       : out std_logic_vector(C_UDP_BUS_W-1 downto 0);
     m_fields_valid : out std_logic                 -- 1-cycle pulse on complete
@@ -115,12 +93,7 @@ architecture rtl of udp_parser is
   signal tlast_r  : std_logic;
 
   ------------------------------------------------------------------------------
-  -- The 66-bit UDP-only field vector.
-  --
-  -- Internal signal, deliberately NOT a port: it exists so the module can be
-  -- verified standalone without unpacking the chained bus. Driven purely by
-  -- registers, so it carries no combinational delay of its own.
-  --
+  -- 66-bit UDP-only field vector (internal, for standalone verification).
   -- Identical to m_fields(C_UDP_BUS_W-1 downto C_UDP_BASE).
   ------------------------------------------------------------------------------
   signal udp_fields : std_logic_vector(C_UDP_FIELDS_W-1 downto 0);
@@ -138,8 +111,7 @@ begin
   vlan_c <= eth_vlan_present(s_fields);
 
   ------------------------------------------------------------------------------
-  -- Data path and upstream field bus: one register stage each, so the two
-  -- advance in lockstep through the whole chain.
+  -- Data path and upstream field bus: one register stage each (lockstep)
   ------------------------------------------------------------------------------
   p_datapath : process (clk)
   begin
@@ -238,16 +210,9 @@ begin
           end case;
 
           ----------------------------------------------------------------------
-          -- Completion and truncation
-          --
-          -- The header needs beats 0..5. A tlast BEFORE beat 5 means it never
-          -- completed: flag it, pulse anyway so downstream still gets a
-          -- "bus has settled" edge, and forward the data untouched.
-          --
-          -- The beat_cnt < 5 guard is essential. beat_cnt saturates at 6, so
-          -- without it every normal packet's tlast would fire this branch,
-          -- producing a spurious second pulse and falsely setting
-          -- hdr_trunc_r on a complete header.
+          -- Completion and truncation. tlast before beat 5 flags truncation
+          -- and still pulses fields_valid. The beat_cnt < 5 guard stops a
+          -- normal packet's tlast (beat_cnt saturated) from re-firing.
           ----------------------------------------------------------------------
           if beat_cnt = 5 then
             fields_valid_r <= '1';

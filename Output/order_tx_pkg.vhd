@@ -1,29 +1,15 @@
 --------------------------------------------------------------------------------
--- order_tx_pkg
---
--- Every field of the outgoing frame that you are expected to edit lives here:
--- MAC addresses, IP addresses, UDP ports, TTL, and the payload layout.
---
--- Derived constants (lengths, padding, the IPv4 header checksum) are computed
--- from those at elaboration, so changing an address or a payload field needs no
--- edit to the RTL.
---
--- Payload layout, as shipped (C_PAYLOAD_BITS = 87, 88 bits on the wire):
---   bytes 0-9    payload(86 downto 7)  (big endian, network order)
---   byte 10      payload(6 downto 0) & '0'   -- one padding bit in the LSB
---   bytes 11..   zero padding
---
--- The payload vector is left-justified in the smallest whole number of bytes
--- and sent most significant byte first; the unused low bits of the last byte
--- are zero.
---
--- Reshape f_payload to change it. The padding keeps the frame at or above the
--- 64-byte minimum and makes its length a multiple of 8, which is what lets the
--- FCS sit in a beat of its own.
---
--- No VLAN tag. The UDP checksum is zero, which IPv4 permits.
---
--- VHDL-2008
+-- File        : order_tx_pkg.vhd
+-- Package     : order_tx_pkg
+-- Description : Editable fields of the outgoing UDP/IPv4/Ethernet frame (MACs,
+--               IPs, UDP ports, TTL, payload width) plus elaboration-time
+--               helpers that build the frame and IPv4 header checksum.
+-- Notes       : - Payload is left-justified in whole bytes, MSB first; unused
+--                 low bits of the last byte are zero (87 bits -> 11 bytes).
+--               - Padding keeps the frame >= 64 bytes and the pre-FCS length a
+--                 multiple of 8 so the FCS sits in its own beat.
+--               - No VLAN tag; UDP checksum is zero (permitted by IPv4).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -42,7 +28,7 @@ package order_tx_pkg is
   constant C_MAC_DST   : t_bytes(0 to 5) := (x"FF", x"FF", x"FF", x"FF", x"FF", x"FF");  -- broadcast
   constant C_MAC_SRC   : t_bytes(0 to 5) := (x"00", x"0A", x"35", x"AA", x"BB", x"CC");
 
-  -- IPv4, byte 0 first on the wire: 192.168.10.20 -> 192.168.10.1
+  -- IPv4, byte 0 first on the wire: 169.254.242.92 -> 255.255.255.255
   constant C_IP_SRC    : t_bytes(0 to 3) := (x"A9", x"FE", x"F2", x"5C");
   constant C_IP_DST    : t_bytes(0 to 3) := (x"FF", x"FF", x"FF", x"FF");  -- 255.255.255.255
 
@@ -133,6 +119,8 @@ package body order_tx_pkg is
     return p;
   end function f_payload;
 
+  ------------------------------------------------------------------------------
+  -- Assemble the full pre-FCS frame: Ethernet, IPv4, UDP headers + payload.
   ------------------------------------------------------------------------------
   function f_frame (payload : std_logic_vector(C_PAYLOAD_BITS - 1 downto 0))
     return t_bytes is

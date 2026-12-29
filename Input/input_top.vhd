@@ -1,24 +1,14 @@
 --------------------------------------------------------------------------------
--- input_top
---
--- Front end of the receive path. Structural, same style as fullparser and
--- order_book_engine_top.
---
---   xgmii -> xgmii64_to_axis   -> AXI-Stream to the parser chain
---         -> xgmii_crc32_rx64  -> fcs_msg_extend_sync -> FCS flags
---
--- The raw XGMII bus feeds both children: the converter strips preamble/SFD and
--- presents the frame as a packet, the checker sees the whole frame including
--- preamble and FCS.
---
--- Single clock throughout, so no CDC. msg_count comes from the MoldUDP64 stage
--- downstream and is paired with the FCS result for this packet by arrival
--- order; msg_count_valid is mold_parser's m_fields_valid pulse.
---
--- resetn is active low here to match the rest of the design; the children take
--- active-high resets.
---
--- VHDL-2008
+-- File        : input_top.vhd
+-- Entity      : input_top
+-- Description : Receive-path front end (structural). Raw XGMII feeds both:
+--                 xgmii64_to_axis  -> AXI-Stream to the parser chain
+--                 xgmii_crc32_rx64 -> fcs_msg_extend_sync -> FCS flags
+-- Notes       : - FCS result is paired with the MoldUDP64 message count by
+--                 arrival order and stretched to msg_count cycles.
+--               - resetn is active low; children take active-high resets.
+--               - Single clock, no CDC.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;

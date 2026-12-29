@@ -1,11 +1,18 @@
 --------------------------------------------------------------------------------
--- XGMII (32-bit, 312.5 MHz) receive FCS checker
--- Lane 0 = rxd(7:0)/rxc(0), bit 0 first on the wire.
--- Expects preamble/SFD present: |S 55 55 55| 55 55 55 D5| data ...
--- Latency: crc_complete aligns with the terminating word delayed by
--- C_XGMII_CRC32_LATENCY registers. Aborted frames (new /S/ before /T/)
--- report fcs_false aligned with that /S/ word instead.
+-- File        : xgmii_crc32_rx.vhd
+-- Package     : xgmii_crc32_pkg
+-- Entity      : xgmii_crc32_rx
+-- Description : 32-bit (312.5 MHz) XGMII receive FCS checker. Expects
+--               preamble/SFD present (|S 55 55 55| 55 55 55 D5| data ...) and
+--               flags each frame as fcs_true / fcs_false.
+-- Notes       : - Lane 0 = rxd(7:0)/rxc(0), bit 0 first on the wire.
+--               - crc_complete follows the /T/ word by C_XGMII_CRC32_LATENCY
+--                 registers. Aborted frames (new /S/ before /T/) report
+--                 fcs_false aligned with that /S/ word.
+--               - 32-bit predecessor of xgmii_crc32_rx64.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 
@@ -83,6 +90,8 @@ architecture rtl of xgmii_crc32_rx is
 begin
 
   ------------------------------------------------------------------------------
+  -- Stage 0: register input, decode /S/, /T/ lane, preamble and SFD
+  ------------------------------------------------------------------------------
   stage0 : process(clk)
     variable is_t : std_logic_vector(3 downto 0);
   begin
@@ -131,6 +140,8 @@ begin
     end if;
   end process;
 
+  ------------------------------------------------------------------------------
+  -- Stage 1: CRC register, frame tracking and per-lane CRC candidates
   ------------------------------------------------------------------------------
   -- Kept as simple decodes so they map to FDSE S/CE pins
   crc_init <= '1' when state = S_SFD  and s0_start = '0' and s0_term = '0' else '0';
@@ -208,6 +219,8 @@ begin
     end if;
   end process;
 
+  ------------------------------------------------------------------------------
+  -- Stage 2: select candidate by /T/ lane and compare with residue
   ------------------------------------------------------------------------------
   stage2 : process(clk)
     variable csel  : std_logic_vector(31 downto 0);

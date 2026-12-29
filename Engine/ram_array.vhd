@@ -1,43 +1,14 @@
 --------------------------------------------------------------------------------
--- ram_array
---
--- The C_NUM_TABLES hash tables, read in parallel and written one at a time.
--- Geometry comes entirely from ram_pkg, so this entity has no generics and
--- drops straight into the engine.
---
--- Geometry comes entirely from ram_pkg's CONFIGURATION block - see the notes
--- there on what limits each axis. Concurrent assertions below catch
--- configurations that would take hours to elaborate or fail to synthesise.
---
--- READS ARE PARALLEL, WRITES ARE NOT
---
--- A key may rest in any table, so a lookup reads every table at once and
--- compares all results against the key. The addresses are generally all
--- different, which is why each table needs its own - hence raddr being a set
--- rather than one value.
---
---   raddr(0) = h0(key)  ->  rdata(0)  \
---   raddr(1) = h1(key)  ->  rdata(1)   |  same cycle, compared in parallel
---   raddr(2) = h2(key)  ->  rdata(2)   |
---   raddr(3) = h3(key)  ->  rdata(3)  /
---
--- An insert or an eviction touches exactly one slot, so a single write port
--- plus wsel is enough and far cheaper than N write ports.
---
--- Fixed-order insertion uses the same ports sequentially: drive all four
--- addresses from hash_all(current_key), select the one table the counter is
--- pointing at, ignore the rest. Costs nothing - the RAMs read every cycle
--- regardless - and avoids a separate address mux.
---
--- READ LATENCY IS ONE CYCLE on every table together. Addresses on cycle N
--- give data on cycle N+1.
---
--- READ-DURING-WRITE RETURNS OLD DATA. A read issued in the same cycle as a
--- write to the same address sees the pre-write contents. Back-to-back inserts
--- landing on one slot will corrupt unless the second is held off until the
--- first write commits - which is what the engine's busy signal is for.
---
--- VHDL-2008
+-- File        : ram_array.vhd
+-- Entity      : ram_array
+-- Description : The C_NUM_TABLES hash tables (ram_sdp each), read in parallel
+--               with one address per table and written one table at a time
+--               (wsel). Geometry comes entirely from ram_pkg.
+-- Notes       : - Read latency 1 cycle on every table together.
+--               - Read-during-write returns old data; back-to-back writes to
+--                 one slot must be held off by the engine (busy).
+--               - Elaboration-time assertions reject unbuildable geometries.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -75,10 +46,7 @@ architecture rtl of ram_array is
 begin
 
   ------------------------------------------------------------------------------
-  -- Configuration guard rails.
-  --
-  -- Elaboration-time, so a bad sweep value fails immediately rather than
-  -- after the tool has spent an hour on it.
+  -- Configuration guard rails (elaboration time)
   ------------------------------------------------------------------------------
   assert C_ADDR_W <= C_ADDR_W_MAX
     report "ram_array: C_ADDR_W = " & integer'image(C_ADDR_W) &
@@ -99,19 +67,14 @@ begin
     severity note;
 
   ------------------------------------------------------------------------------
-  -- Decode wsel into per-table write enables.
-  --
-  -- An out-of-range wsel matches no table, so the write is dropped rather than
-  -- landing somewhere unintended. Reachable only when C_NUM_TABLES is not a
-  -- power of two.
+  -- Decode wsel into per-table write enables (out-of-range wsel is dropped)
   ------------------------------------------------------------------------------
   g_wdecode : for i in 0 to C_NUM_TABLES-1 generate
     we_table(i) <= we when unsigned(wsel) = i else '0';
   end generate g_wdecode;
 
   ------------------------------------------------------------------------------
-  -- The tables. Identical, independent, no shared state - which is what allows
-  -- all C_NUM_TABLES reads to happen at once.
+  -- The tables: identical and independent, all read every cycle
   ------------------------------------------------------------------------------
   g_tables : for i in 0 to C_NUM_TABLES-1 generate
 

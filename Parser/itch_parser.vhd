@@ -1,88 +1,23 @@
 --------------------------------------------------------------------------------
--- itch_parser
---
--- Stage 5 of the market-data header parser pipeline.
---
--- ============================================================================
--- WHY THIS IS NOT THE PREVIOUS DESIGN
--- ============================================================================
--- The old parser framed arithmetically inside a single feedback loop:
---
---     start -> mux 2 length bytes out of the view -> 18-bit add -> compare
---           -> next start -> register
---
--- and did it TWICE per beat. That is a recurrence, so no amount of pipelining
--- shortens it, and it did not close at 161 MHz on Virtex-7.
---
--- Here the adder is moved OUT of the loop. Every cycle, for all eight lanes of
--- the beat in win_r(0), the next-block offset is computed SPECULATIVELY:
---
---     nxt(o) = o + len(o) + 2      for o = 0 .. 7, in parallel
---
--- The two length bytes at lane o are a STATIC SLICE of the 16-byte view, so
--- there is no mux in front of the adder - just eight independent 10-bit adds.
--- The results are registered as a lookup table, and the framing recurrence
--- degenerates to a pointer chase through registered values:
---
---     if rem = 0 then  (rem, lane) <= tbl(lane);   -- one 8:1 mux
---     else             rem         <= rem - 1;     -- one 7-bit decrement
---
--- No adder, no length read, no compare chain. Three logic levels.
---
--- ============================================================================
--- TWO FACTS THAT MAKE IT WORK - both provable from spec_msg_len
--- ============================================================================
--- 1. A SECOND BLOCK CAN ONLY START IN THE SAME BEAT IF THE FIRST IS 'T'.
---    A second start needs nxt(o) <= 7, i.e. len <= 5 - o. T is the only type
---    with len <= 5 (it is 5), which forces o = 0. So the second hop is
---    precomputed in the speculative stage as nxt(nxt(o)) and a THIRD hop is
---    impossible: two blocks are at least 7 wire bytes each, so the third
---    start is at least 14 - always outside the beat.
---
--- 2. NO IN-SCOPE MESSAGE EVER COMPLETES IN THE BEAT IT STARTS.
---    The shortest in-scope type is D at 18 + 2 = 20 wire bytes. So at most
---    ONE message can be retired per beat, one command can be produced per
---    cycle, and NO elastic buffering is needed anywhere in the chain.
---
--- ============================================================================
--- SCOPE
--- ============================================================================
--- A, U, E and D are decoded and emitted. T is framed and its seconds value is
--- captured, but no event is emitted. Every other type is framed (so the length
--- chain stays correct) and discarded.
---
--- F and C are DELIBERATELY OUT OF SCOPE per the current requirement. They are
--- book-affecting types: F is an Add Order carrying a participant ID and C is
--- an Order Executed at a price differing from the display price. Re-enabling
--- them is a one-line edit in each of f_in_scope and f_decode_scoped - both are
--- marked. Nothing else changes, and no logic depth is added, because A/F and
--- E/C share their byte layouts up to the fields the book needs.
---
--- ============================================================================
--- LATENCY AND THROUGHPUT
--- ============================================================================
---   one 8-byte beat per cycle, s_axis_tready tied high
---   THREE cycles from the arrival of the beat that completes a message to
---   msg_valid; book_input_stage adds one, for four to the order FIFO
---   one message per cycle sustained
---
--- There is no AXI-Stream master. The packet bytes stop here.
---
--- ============================================================================
--- FRAMING
--- ============================================================================
--- Driven by the length chain plus the end of the packet, NOT by the Mold
--- message_count. The framed count is reported raw on pkt_msg_count; a
--- downstream checker compares it against message_count from the field bus.
---
--- Payload starts at byte 62 untagged (beat 7, lane 6) or byte 66 tagged
--- (beat 8, lane 2).
---
--- The Mold sequence number is read from the raw window at payload start,
--- not from the field bus: the bus is sampled one beat before the sequence
--- number is complete. See the payload-start block in p_frame.
---
--- VHDL-2008
+-- File        : itch_parser.vhd
+-- Entity      : itch_parser
+-- Description : Parser stage 5. Frames ASX ITCH messages inside the MoldUDP64
+--               payload and emits one event per decoded message (type, 512-bit
+--               field union, index, sequence number, status, packet context).
+-- Notes       : - Framing is a pointer chase through a registered speculative
+--                 table (next-block offset per lane), keeping the adder out of
+--                 the recurrence. Only a 'T' can share a start beat with a
+--                 second block; no in-scope message completes in its start
+--                 beat, so at most one retires per beat.
+--               - Scope: A, U, E, D decoded and emitted; T captured to
+--                 exchange_seconds; all other types framed and discarded.
+--                 F and C are out of scope (marked "ADD F AND C HERE").
+--               - Latency: 3 cycles from the completing beat to msg_valid.
+--                 One beat per cycle, s_axis_tready tied high; no master.
+--               - Framing follows the length chain and the packet end, not the
+--                 Mold message_count (framed count reported on pkt_msg_count).
+--               - Payload starts at byte 62 untagged, byte 66 tagged.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -100,17 +35,23 @@ entity itch_parser is
     clk    : in  std_logic;
     resetn : in  std_logic;                        -- synchronous, active low
 
-    -- AXI-Stream slave -------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream slave
+    ----------------------------------------------------------------------------
     s_axis_tdata   : in  std_logic_vector(63 downto 0);
     s_axis_tkeep   : in  std_logic_vector(7 downto 0);
     s_axis_tvalid  : in  std_logic;
     s_axis_tready  : out std_logic;                -- tied high, never stalls
     s_axis_tlast   : in  std_logic;
 
-    -- Upstream field bus -----------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Upstream field bus
+    ----------------------------------------------------------------------------
     s_fields       : in  std_logic_vector(C_MOLD_BUS_W-1 downto 0);
 
-    -- Per-message event ------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Per-message event
+    ----------------------------------------------------------------------------
     msg_valid      : out std_logic;
     msg_type       : out std_logic_vector(7 downto 0);
     msg_fields     : out std_logic_vector(C_MSG_FIELDS_W-1 downto 0);
@@ -120,10 +61,14 @@ entity itch_parser is
     msg_status     : out std_logic_vector(C_MSG_STATUS_W-1 downto 0);
     pkt_fields     : out std_logic_vector(C_ITCH_PKT_W-1 downto 0);
 
-    -- Exchange clock, from the most recent Seconds message -------------------
+    ----------------------------------------------------------------------------
+    -- Exchange clock, from the most recent Seconds message
+    ----------------------------------------------------------------------------
     exchange_seconds : out std_logic_vector(31 downto 0);
 
-    -- Packet-level status ----------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Packet-level status
+    ----------------------------------------------------------------------------
     pkt_done         : out std_logic;
     pkt_msg_count    : out std_logic_vector(15 downto 0)   -- as framed
   );
@@ -144,11 +89,8 @@ architecture rtl of itch_parser is
   type byte_t is array (natural range <>) of std_logic_vector(7 downto 0);
 
   ------------------------------------------------------------------------------
-  -- Big-endian field of n bytes starting at message byte i.
-  --
-  -- Written as a loop rather than a concatenation chain: byte_t, t_typ8 and
-  -- win_t all have std_logic_vector as their element type, which makes a bare
-  -- "&" between two 8-bit vectors ambiguous anywhere in this architecture.
+  -- Big-endian field of n bytes starting at message byte i. A loop, because
+  -- a bare '&' of two bytes is ambiguous in this architecture.
   ------------------------------------------------------------------------------
   function be (buf : std_logic_vector; i : natural; n : natural)
     return std_logic_vector is
@@ -161,12 +103,8 @@ architecture rtl of itch_parser is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Rolling window of raw beats. win_r(0) is the NEWEST.
-  --
-  -- Depth 12 covers the deepest read: an E message starting at lane 7 puts its
-  -- start beat at window index 8, and the readout runs six beats newer than
-  -- that. Indices are taken mod C_WIN_BEATS, so a short message harmlessly
-  -- wraps onto stale beats it never reads.
+  -- Rolling window of raw beats, win_r(0) newest. Depth 12 covers the
+  -- deepest read (E starting at lane 7); indices wrap mod C_WIN_BEATS.
   ------------------------------------------------------------------------------
   constant C_WIN_BEATS : natural := 12;
 
@@ -174,11 +112,7 @@ architecture rtl of itch_parser is
   signal win_r : win_t := (others => (others => '0'));
 
   ------------------------------------------------------------------------------
-  -- Extraction width.
-  --
-  -- The deepest byte any in-scope decode reads is 35 (exchange order type on
-  -- A/U). 40 bytes from message byte 0 covers it with margin and keeps the
-  -- rotate small.
+  -- Extraction width: 40 bytes covers the deepest in-scope read (byte 35)
   ------------------------------------------------------------------------------
   constant C_EXT_BYTES : natural := 40;
   constant C_EXT_W     : natural := C_EXT_BYTES * 8;
@@ -211,28 +145,16 @@ architecture rtl of itch_parser is
   signal tb_lenok  : std_logic_vector(0 to 7) := (others => '0');
   signal tb_two    : std_logic_vector(0 to 7) := (others => '0');
 
-  -- A 'T' absorbed by the hop is retired without ever getting an in-flight
-  -- record, so its seconds value is captured here instead. The hop can only
-  -- happen at lane 0 (see the proof in the header), so this is one static
-  -- slice rather than a per-lane table.
+  -- Seconds of a 'T' absorbed by the hop (a hop only occurs at lane 0)
   signal t0_hit_r  : std_logic := '0';
   signal t0_secs_r : std_logic_vector(31 downto 0) := (others => '0');
 
   ------------------------------------------------------------------------------
-  -- Framing-domain replicas of the sideband.
-  --
-  -- The table registered at the end of cycle W describes the beat that was in
-  -- win_r(0) DURING W, which is win_r(1) during W+1. So tlast, tkeep and the
-  -- field bus need a two-deep delay on the same enable as the window, while
-  -- the framing valid is a plain one-cycle delay of tvalid: the window
-  -- advances one beat per valid cycle, so each beat appears as win_r(0)
-  -- exactly once and is framed exactly once.
+  -- Framing-domain sideband replicas: tlast/tkeep/fields delayed on the
+  -- window enable so they line up with win_r(1), the beat being framed
   ------------------------------------------------------------------------------
-  -- Framing beat X needs beat X+1 for lookahead, so the LAST beat of a packet
-  -- can only be framed once something follows it. flush_r manufactures that
-  -- one extra advance after tlast; the bytes it shifts in are garbage, but
-  -- they can only reach a block starting at lane 6 or 7 of the final beat,
-  -- which is truncated and dropped anyway.
+  -- flush_r: one extra advance after tlast so the last beat can be framed
+  -- (framing needs the following beat as lookahead)
   signal flush_r : std_logic := '0';
   signal adv_c   : std_logic;
 
@@ -264,12 +186,8 @@ architecture rtl of itch_parser is
   signal fl_typ_r    : std_logic_vector(7 downto 0) := (others => '0');
   signal fl_len_r    : unsigned(15 downto 0) := (others => '0');
   signal fl_slane_r  : unsigned(2 downto 0) := (others => '0');
-  -- Window index of the block's START beat, counted rather than predicted.
-  -- Set to 1 when the block is framed and incremented every framing beat, so
-  -- at retire time win_r(fl_base_r) IS the start beat - with no correction for
-  -- the tail case and, more importantly, no arithmetic in front of the 12:1
-  -- beat mux. This is the select for the deepest datapath in the design, so it
-  -- has to arrive as a bare register output.
+  -- Window index of the block's start beat. Counted, so win_r(fl_base_r)
+  -- is the start beat at retire with no arithmetic ahead of the 12:1 mux.
   signal fl_base_r   : unsigned(3 downto 0) := (others => '0');
   signal fl_scope_r  : std_logic := '0';
   signal fl_lenok_r  : std_logic := '0';
@@ -280,9 +198,7 @@ architecture rtl of itch_parser is
   signal seq_r     : unsigned(63 downto 0) := (others => '0');
 
   ------------------------------------------------------------------------------
-  -- Retire decisions. Read by the framing process AND by the extract process,
-  -- which runs in the SAME cycle off the fl_* registers - that is where the
-  -- fourth cycle of end-to-end latency comes back.
+  -- Retire decisions, shared by the framing and extract processes
   ------------------------------------------------------------------------------
   signal sl_c       : unsigned(2 downto 0);
   signal end_ok_c   : std_logic;
@@ -315,18 +231,9 @@ architecture rtl of itch_parser is
   signal pkt_count_r  : std_logic_vector(15 downto 0) := (others => '0');
 
   ------------------------------------------------------------------------------
-  -- Types that occupy the in-flight record and are extracted at retire time.
-  --
-  -- T is deliberately NOT here. At 5 + 2 = 7 wire bytes it is the one type
-  -- short enough to start AND finish inside a single beat, which would break
-  -- the invariant that at most one message retires per beat - a trailing T
-  -- would be loaded in the final beat and then dropped by the packet end
-  -- before it could be retired. Seconds is captured from the speculative
-  -- table at LOAD time instead, which needs no in-flight slot at all.
-  --
-  -- Every type in here is at least 20 wire bytes, so no two can end in the
-  -- same 8-byte beat.
-  --
+  -- Types held in the in-flight record and extracted at retire. All are
+  -- >= 20 wire bytes, so at most one retires per beat. T is excluded; its
+  -- seconds value is captured at load time instead.
   -- ADD F AND C HERE to bring them back into scope.
   ------------------------------------------------------------------------------
   function f_in_scope (t : std_logic_vector(7 downto 0)) return boolean is
@@ -335,16 +242,9 @@ architecture rtl of itch_parser is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Fixed-offset decode, restricted to the in-scope types.
-  --
-  -- Produces the standard C_FLD_* layout from itch_parser_pkg so the field bus
-  -- is unchanged, but only populates what A/U/E/D actually carry. MATCHID,
-  -- POWNER, PCP, PRINT and CROSS stay zero because the types that carry them
-  -- (F, C, P) are out of scope.
-  --
-  -- This is decode_msg with the out-of-scope arms removed; it exists here
-  -- rather than in the package because the extraction buffer is 40 bytes and
-  -- decode_msg indexes to byte 57 for C.
+  -- Fixed-offset decode for the in-scope types (A/U/E/D) into the standard
+  -- C_FLD_* layout; fields only carried by F/C/P stay zero. Local copy of
+  -- decode_msg because the extraction buffer is only 40 bytes.
   ------------------------------------------------------------------------------
   function f_decode_scoped (buf : std_logic_vector;
                             t   : std_logic_vector(7 downto 0))
@@ -442,11 +342,8 @@ begin
   end process p_window;
 
   ------------------------------------------------------------------------------
-  -- SPECULATIVE STAGE
-  --
-  -- Eight independent length reads and adds, then the two-hop composition.
-  -- Everything here is feed-forward from win_r(0) and the incoming beat, so it
-  -- can take a further pipeline stage if it ever needs one.
+  -- Speculative stage: eight parallel length reads and adds from win_r(0),
+  -- then the two-hop composition (feed-forward only)
   ------------------------------------------------------------------------------
   p_spec : process (clk)
     variable v_view : byte_t(0 to 15);
@@ -530,10 +427,8 @@ begin
             c_sl   := o;
           end if;
 
-          -- c_nxt is where the pointer lands, in this beat's frame. It is
-          -- always >= 8: a non-hop entry did not fit in the beat, and a hopped
-          -- entry is at least 14. So the shift into the next beat's frame
-          -- never goes negative.
+          -- c_nxt is where the pointer lands in this beat's frame; always >= 8, so
+          -- the shift into the next beat's frame never goes negative
           v_p  := c_nxt - to_unsigned(8, C_NXT_W);
           tb_rem(o)  <= resize(v_p(C_NXT_W-1 downto 3), C_REM_W);
           tb_lane(o) <= v_p(2 downto 0);
@@ -543,9 +438,7 @@ begin
           tb_slane(o) <= to_unsigned(c_sl, 3);
           tb_two(o)   <= v_hop(o);
 
-          -- Seconds is message bytes 1..4, i.e. view(c_sl+3 .. c_sl+6). c_sl
-          -- is at most 7, so this never leaves the 16-byte view. A T that ran
-          -- past the end of the beat would be truncated and is not a message.
+          -- Seconds = message bytes 1..4 = view(c_sl+3 .. c_sl+6), always in view
           tb_secs(o)(31 downto 24) <= v_view(c_sl + 3);
           tb_secs(o)(23 downto 16) <= v_view(c_sl + 4);
           tb_secs(o)(15 downto  8) <= v_view(c_sl + 5);
@@ -595,24 +488,15 @@ begin
   first_beat_c <= to_unsigned(8, 4) when vlan_c = '1' else to_unsigned(7, 4);
   first_lane_c <= to_unsigned(2, 3) when vlan_c = '1' else to_unsigned(6, 3);
 
-  -- Armed one beat early so the state is already (rem = 0, lane = first_lane)
-  -- when the first payload beat is framed. Keeping the override off the
-  -- recurrence input this way costs one 2:1 mux, not a comparator.
+  -- Armed one beat early so (rem = 0, lane = first_lane) holds when the
+  -- first payload beat is framed
   pay_arm_c <= '1' when fv_valid = '1' and active_r = '0'
                     and fv_beat = (first_beat_c - 1)
                else '0';
 
   ------------------------------------------------------------------------------
-  -- End-of-packet guards.
-  --
-  -- These read fv_keep BIT BY BIT rather than decoding a highest-valid-lane and
-  -- comparing against it. tkeep is contiguous, so fv_keep(n) already answers
-  -- "is the byte at lane n real", and an 8:1 mux of registered bits replaces a
-  -- priority encoder, an increment and a 4-bit comparator.
-  --
-  -- That matters because these signals gate the framing recurrence as well as
-  -- the emit stage: anything deep here lands directly on the rem_r / lane_r
-  -- path, which is the one path in the design that has to stay shallow.
+  -- End-of-packet guards. fv_keep is read bit by bit (tkeep is contiguous)
+  -- to keep these shallow - they gate the framing recurrence.
   ------------------------------------------------------------------------------
 
   -- Start lane of the block that SURVIVES this beat. It differs from lane_r
@@ -624,14 +508,12 @@ begin
   end_ok_c <= '1' when fv_last = '0' or lane_r = 0
               else fv_keep(to_integer(lane_r) - 1);
 
-  -- A block starts here at all: its first byte must be inside the packet.
-  -- Without this, Ethernet padding frames as a stream of zero-length blocks
-  -- and inflates pkt_msg_count.
+  -- A block starts here at all (first byte inside the packet); stops
+  -- Ethernet padding being framed as zero-length blocks
   start_ok_c <= '1' when fv_last = '0' else fv_keep(to_integer(lane_r));
 
-  -- ...and separately, whether the SURVIVING block exists. On the last beat a
-  -- hop can absorb a real T and leave the second block pointing past the end
-  -- of the packet, in which case only the T is there.
+  -- Whether the surviving block exists (a hop on the last beat can leave it
+  -- pointing past the packet end)
   surv_ok_c <= '1' when fv_last = '0' else fv_keep(to_integer(sl_c));
 
   ret_norm_c <= '1' when fv_valid = '1' and active_r = '1' and rem_r = 0
@@ -653,10 +535,8 @@ begin
   retire_c <= (ret_norm_c or ret_tail_c) and armed_r and fl_scope_r;
 
   ------------------------------------------------------------------------------
-  -- THE FRAMING RECURRENCE
-  --
-  -- One 8:1 mux of registered table entries, one 7-bit decrement, one 2:1
-  -- select. Everything else in this process is off the loop.
+  -- THE FRAMING RECURRENCE: one 8:1 mux of table entries, one 7-bit
+  -- decrement, one 2:1 select. Everything else is off the loop.
   ------------------------------------------------------------------------------
   p_frame : process (clk)
     variable v_l   : integer range 0 to 7;
@@ -709,10 +589,8 @@ begin
               lane_r <= tb_lane(v_l);
 
               armed_r     <= '1';
-              -- 2, not 1: this value first takes effect on the beat AFTER the
-              -- one the block was framed in, and win_r(1) is the beat being
-              -- framed. So at a retire d beats later it reads 1 + d, which is
-              -- exactly the window index of the start beat.
+              -- 2, not 1: takes effect the beat after framing, so at retire it equals
+              -- the window index of the start beat
               fl_base_r   <= to_unsigned(2, 4);
               fl_typ_r    <= tb_typ(v_l);
               fl_len_r    <= tb_len(v_l);
@@ -720,9 +598,8 @@ begin
               fl_scope_r  <= tb_scope(v_l);
               fl_lenok_r  <= tb_lenok(v_l);
 
-              -- A hop absorbed a T in this same beat. That T consumed the
-              -- CURRENT sequence number, so the surviving block takes the next
-              -- one and the counters advance by two.
+              -- A hop absorbed a T in this beat and used the current sequence number,
+              -- so the surviving block takes the next one (counters advance by two)
               if tb_two(v_l) = '1' then
                 fl_idx_r <= index_r + 1;
                 fl_seq_r <= seq_r + 1;
@@ -763,23 +640,10 @@ begin
             lane_r   <= first_lane_c;
             index_r  <= (others => '0');
 
-            -- Mold sequence number, taken from the WINDOW, not the field bus.
-            --
-            -- fv_fields is a replica of s_fields as it stood while this beat
-            -- was at the input, and the Mold stage has not finished the
-            -- sequence number by then: its last byte arrives one beat later.
-            -- The window already holds both beats it needs, because win_r(1)
-            -- is the beat being framed and win_r(0) is the one after it.
-            --
-            --   untagged  bytes 52..59 = framing beat 6 lanes 4..7
-            --                          & framing beat 7 lanes 0..3
-            --             pay_arm is on beat 6: win_r(1) = 6, win_r(0) = 7
-            --
-            --   tagged    bytes 56..63 = framing beat 7 lanes 0..7
-            --             pay_arm is on beat 7: win_r(1) = 7
-            --
-            -- Big-endian: lane order is wire order, so the earliest byte
-            -- goes to the most significant position.
+            -- Mold sequence number from the window (the field bus is one beat early):
+            --   untagged  bytes 52..59 = win_r(1) lanes 4..7 & win_r(0) lanes 0..3
+            --   tagged    bytes 56..63 = win_r(1) lanes 0..7
+            -- Big-endian: earliest byte to the most significant position.
             if vlan_c = '1' then
               for k in 0 to 7 loop
                 v_seq(63 - 8*k downto 56 - 8*k) := bsel(win_r(1), k);
@@ -815,19 +679,10 @@ begin
   end process p_frame;
 
   ------------------------------------------------------------------------------
-  -- EXTRACT AND DECODE
-  --
-  -- Runs in the SAME cycle as the recurrence, reading fl_slane_r and
-  -- fl_base_r directly rather than waiting on a handoff register.
-  --
-  -- Every mux select on this chain - fl_base_r, fl_slane_r, fl_typ_r - is a
-  -- bare register output. Nothing combinational sits in front of the beat
-  -- selection, which is what keeps this path down to three mux stages.
-  --
-  -- Select-then-rotate, not rotate-then-select: seven whole beats are picked
-  -- out of the window with a 12:1 mux, and only those 56 bytes are rotated by
-  -- the start lane. That is shallower and far smaller than rotating the whole
-  -- window.
+  -- EXTRACT AND DECODE. Same cycle as the recurrence; every mux select
+  -- (fl_base_r, fl_slane_r, fl_typ_r) is a bare register output.
+  -- Select-then-rotate: 7 beats picked by a 12:1 mux, then rotated by the
+  -- start lane.
   ------------------------------------------------------------------------------
   p_emit : process (clk)
     variable v_base : integer;
@@ -850,11 +705,8 @@ begin
         seconds_r    <= (others => '0');
       else
 
-        -- Exchange clock. Captured when the block is FRAMED, not when it
-        -- retires: a T is short enough to be the last message in a packet and
-        -- finish inside the final beat, where there is no later beat to retire
-        -- it in. Both cases are gated on load_c so a speculative read that
-        -- framing never selects cannot corrupt the clock.
+        -- Exchange clock, captured when a T is framed (a trailing T may never
+        -- retire); gated on load_c
         if first_ok_c = '1' then
           if load_c = '1' and tb_ist(to_integer(lane_r)) = '1' then
             -- The surviving block is a T. It sits after any T the hop
@@ -867,25 +719,11 @@ begin
           end if;
         end if;
 
-        -- The wide payload registers run on fv_valid, NOT on retire_c.
-        --
-        -- retire_c is several levels of end-of-packet logic deep, and gating
-        -- msg_fields_r (512), pkt_fields_r (523) and the seqnum/index/length
-        -- word with it put over 1100 clock enables on one late net - which
-        -- cost more in fanout routing than the logic did. Only msg_valid_r
-        -- needs it, so only msg_valid_r gets it. Downstream already qualifies
-        -- the payload with msg_valid, so letting it carry junk on the cycles
-        -- in between is free.
-        --
-        -- fv_valid is a plain registered copy of the advance strobe, so this
-        -- enable is a register output straight to the CE pins with no logic in
-        -- between, and the datapath still stops toggling between packets.
+        -- Wide payload registers enable on fv_valid, not retire_c, keeping ~1100
+        -- clock enables off a late net. Only msg_valid_r uses retire_c.
         if fv_valid = '1' then
 
-          -- win_r(1) is the beat being framed and fl_base_r is how many beats
-          -- ago the block started, so win_r(fl_base_r) is its start beat. True
-          -- for the tail retire as well, which is why there is no correction
-          -- term and no logic ahead of the mux.
+          -- win_r(fl_base_r) is the block's start beat (also for the tail retire)
           v_base := to_integer(fl_base_r);
 
           for k in 0 to 6 loop

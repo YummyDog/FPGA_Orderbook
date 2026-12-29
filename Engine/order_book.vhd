@@ -1,57 +1,47 @@
 --------------------------------------------------------------------------------
--- order_book
+-- File        : order_book.vhd
+-- Entity      : order_book
+-- Description : The order book engine proper. Consumes the normalised command
+--               stream (ADD / EXEC / REPLACE / DELETE against an
+--               (order_id, side) key), maintains the cuckoo order table and
+--               emits ADD / DELETE level mutations to price_storage.
+-- Notes       : Semantics (spec 2.6.2):
+--               - ADD     insert a resting order at s_price with s_qty
+--               - REPLACE order loses priority: remove the old resting qty and
+--                         insert at the new price and qty
+--               - EXEC    s_qty is an executed delta; the price is recovered
+--                         from the stored order (s_px_valid is low)
+--               - DELETE  remove the order outright
+--               An order reaching zero qty is removed without a Delete, except
+--               when s_undisc is set (hence s_undisc is stored).
 --
--- The order book engine proper. Consumes the normalised command stream from
--- book_input_stage and maintains the book.
---
--- Interface is command-level, not message-level: every ITCH concern - byte
--- offsets, message types, the quantity and price semantic overloads - has
--- already been resolved upstream. This module sees only ADD / EXEC / REPLACE
--- / DELETE against an (order_id, side) key.
---
--- Semantics this module is responsible for (spec 2.6.2):
---
---   ADD      insert a resting order at s_price with s_qty
---   REPLACE  the order loses priority: remove the old resting quantity and
---            insert at the new price and quantity
---   EXEC     s_qty is an executed DELTA. Subtract it from the resting
---            quantity. s_px_valid is low, so the price to decrement must be
---            recovered from the stored order, never from the command.
---   DELETE   remove the order outright
---
---   An order that reaches zero remaining quantity is removed WITHOUT a
---   Delete message ever arriving - except when s_undisc is set, where the
---   order rests with zero visible quantity and does get an explicit D.
---   This is why s_undisc must be stored with the order.
---
--- VHDL-2008
---------------------------------------------------------------------------------
--- IMPORTANT NOTES / possible improvements
---
--- -> First stage is getting each operation to work by themselves -> secodn stage is to get operations 
---    working simaltneously (multi read ram module will be needed)
---
--- -> arbiter for write ports for different processes !!OR!! seperate processes into different modules entirely (an order book top level will MUX write ports)
---
--- -> For lookup logic a counter could possibly used instead of the looking_r signal.
---
--- -> For insertion logic, write address port is just a delayed version of the read port (logic could be altered to remove clutter)
---
--- -> carry chain explanation in report ???? - + zero extra depth with < operator
---
--- -> EXEC into 0 qty / undiscoled stuff not implemented.
---
--- -> Master tvalid can possibly be changed to an event signal
---
--- -> major cleanup needed
---
--- -> For master data output to price level storage only ADD and DELETE ops will be used: EXEC -> DELETE executed amount, REPLACE -> ADD new order + DELETE old order.
---
--- -> Throughput needs to be tested ie find the earliest point data can be accepted for both insertion and modify - repalce op will differentiaite them
---
---
--- !!!!!PIPELINING!!!!!!
--- pipelining modify path to meet timing on baord. - applies to all modify ops however delete/replace could possibly be reverted.
+--               IMPORTANT NOTES / possible improvements
+--               - First stage is getting each operation to work by itself;
+--                 second stage is to get operations working simultaneously
+--                 (multi-read RAM module will be needed).
+--               - Arbiter for write ports for different processes, OR separate
+--                 processes into different modules entirely (an order book top
+--                 level will MUX write ports).
+--               - For lookup logic a counter could possibly be used instead of
+--                 the looking_r signal.
+--               - For insertion logic, the write address port is just a delayed
+--                 version of the read port (logic could be altered to remove
+--                 clutter).
+--               - Carry chain explanation in report? (+ zero extra depth with
+--                 the < operator)
+--               - EXEC into 0 qty / undisclosed handling not implemented.
+--               - Master tvalid could possibly be changed to an event signal.
+--               - Major cleanup needed.
+--               - For master data output to price level storage only ADD and
+--                 DELETE ops will be used: EXEC -> DELETE executed amount,
+--                 REPLACE -> ADD new order + DELETE old order.
+--               - Throughput needs to be tested, i.e. find the earliest point
+--                 data can be accepted for both insertion and modify (the
+--                 replace op will differentiate them).
+--               - PIPELINING: the modify path is pipelined to meet timing on
+--                 the board. Applies to all modify ops, however delete/replace
+--                 could possibly be reverted.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -63,8 +53,7 @@ use work.hash65_pkg.all;
 use work.order_book_pkg.all;
 entity order_book is
   generic (
-    -- Live-order capacity. Sized so the structure never runs hot; a single
-    -- ASX instrument is expected to rest far fewer than this.
+    -- Live-order capacity (a single ASX instrument rests far fewer)
     G_MAX_ORDERS : natural := 16384
   );
   port (
@@ -89,29 +78,36 @@ entity order_book is
 
     busy : out std_logic;
 
-    -- Write port
+    ----------------------------------------------------------------------------
+    -- Order table write port
+    ----------------------------------------------------------------------------
     we    : out std_logic;
     wsel  : out t_sel := (others => '0'); -- which table
     waddr : out t_addr; -- slot within that table
     wdata : out t_slot; -- valid + key + value, full width
 
-    -- Read ports
+    ----------------------------------------------------------------------------
+    -- Order table read ports
+    ----------------------------------------------------------------------------
     raddr : out t_addr_set; -- one address per table
     rdata : in t_slot_set; -- all tables, valid 1 cycle after raddr
 
-    -- Master AXI
+    ----------------------------------------------------------------------------
+    -- Master: level mutations to price_storage
+    ----------------------------------------------------------------------------
     m_tvalid : out std_logic := '0';
     m_tready : in std_logic;
 
-    -- Data trf
     m_side  : out std_logic                     := '0'; -- 0 = buy, 1 = sell
     m_qty   : out std_logic_vector(31 downto 0) := (others => '0'); -- absolute on ADD/REPLACE, delta on EXEC
     m_price : out std_logic_vector(31 downto 0) := (others => '0'); -- qualified by s_px_valid
     m_op    : out t_book_op                     := OP_ADD; -- ADD / EXEC / REPLACE / DELETE
 
-    --timestamping
-    ts_op   : out t_book_op := OP_ADD; --for timestamping (sends the original op)
-    ts_en   : out std_logic; --timestamp enable (first we)
+    ----------------------------------------------------------------------------
+    -- Timestamping
+    ----------------------------------------------------------------------------
+    ts_op   : out t_book_op := OP_ADD; -- for timestamping (sends the original op)
+    ts_en   : out std_logic; -- timestamp enable (first we)
     ts_side : out std_logic := '0';
     ts_id   : out std_logic_vector(63 downto 0) := (others => '0')
 
@@ -129,9 +125,9 @@ architecture rtl of order_book is
   -- Insertion
   ------------------------------------------------------------------------------
   signal busy_i          : std_logic                                                      := '0';
-  signal table_cnt       : unsigned(integer(ceil(log2(real(C_NUM_TABLES)))) - 1 downto 0) := (others => '0'); -- Unsigned coutner for number of tables
-  signal key_r           : t_vkey                                                         := (others => '0'); -- Key reg
-  signal addr_r          : t_addr                                                         := (others => '0'); -- Addr reg
+  signal table_cnt       : unsigned(integer(ceil(log2(real(C_NUM_TABLES)))) - 1 downto 0) := (others => '0'); -- Unsigned counter for number of tables
+  signal key_r           : t_vkey                                                         := (others => '0'); -- key reg
+  signal addr_r          : t_addr                                                         := (others => '0'); -- addr reg
   signal insertion_we    : std_logic                                                      := '0';
   signal insertion_waddr : t_addr                                                         := (others => '0');
   signal insertion_wdata : t_slot                                                         := (others => '0');
@@ -143,9 +139,9 @@ architecture rtl of order_book is
   ------------------------------------------------------------------------------
   -- Lookup/Modify/Delete
   ------------------------------------------------------------------------------
-  signal lookup_r     : t_key     := (others => '0'); --hold lookup/delete value
-  signal modify_r     : t_val     := (others => '0'); --hold modification value
-  signal lookup_found : std_logic := '0'; --pipeline bit
+  signal lookup_r     : t_key     := (others => '0'); -- hold lookup/delete value
+  signal modify_r     : t_val     := (others => '0'); -- hold modification value
+  signal lookup_found : std_logic := '0'; -- pipeline bit
   signal looking_r    : std_logic := '0';
   signal modify_we    : std_logic := '0';
   signal modify_waddr : t_addr    := (others => '0');
@@ -154,7 +150,7 @@ architecture rtl of order_book is
   signal op_r         : t_book_op := OP_ADD;
   signal lookup_store : t_val     := (others => '0');
   signal side_store   : std_logic := '0';
-  signal replacing_r  : std_logic := '0'; --Replace order -> ADD and DELETION beats required.
+  signal replacing_r  : std_logic := '0'; -- replace order -> ADD and DELETE beats required
 
   signal raddr_i : t_addr_set := (others => (others => '0'));
 
@@ -170,6 +166,9 @@ begin
   s_tready <= s_tready_i;
   s_xfer   <= s_tvalid and s_tready_i;
 
+  ------------------------------------------------------------------------------
+  -- TABLE COUNTER
+  ------------------------------------------------------------------------------
   counter : process (clk)
     -- Cycles through tables individually for insertion.
   begin
@@ -190,7 +189,7 @@ begin
           table_cnt <= (others => '0');
         end if;
 
-        if s_xfer = '1' then --pass op through to ts.
+        if s_xfer = '1' then -- pass op through to ts
           ts_op   <= s_op;
           ts_id   <= s_order_id;
           ts_side <= s_side;
@@ -216,8 +215,11 @@ begin
         insertion_we    <= '0';
         evicting_r      <= '0';
       else
+        -- Both the key and addr registers are taken from the read port every
+        -- cycle, except on the first cycle where the key and addr registers are
+        -- loaded straight from the input key.
         if s_xfer = '1' and s_op = OP_ADD then
-          -- First Beat -> AXI handsahke complete: key saved to reg + status bit set high
+          -- First beat -> AXI handshake complete: key saved to reg + status bit set high
           busy_i  <= '1';
           key_r   <= '1' & key; -- add valid bit
           value_r <= value;
@@ -231,8 +233,6 @@ begin
           value_r <= rdata(to_integer(table_cnt - 1))(VAL_RANGE);
           addr_r  <= hash(rdata(to_integer(table_cnt - 1))(KEY_RANGE), to_integer(table_cnt));
         end if;
-        -- Both the key and addr registers are taken from the read port every cycle, except on the first cycle where the key
-        -- and addr registers are loaded straight from the input key.
 
         if busy_i = '1' then
           -- Second beat+ set write ports to write from first table -> eviction logic
@@ -243,7 +243,7 @@ begin
 
           insertion_we    <= '1';
           insertion_waddr <= addr_r;
-          insertion_wdata <= key_r & value_r; --write key to table
+          insertion_wdata <= key_r & value_r; -- write key to table
           insertion_wsel  <= std_logic_vector(table_cnt - 1);
           if rdata(to_integer(table_cnt - 1))(C_VALID_BIT) = '0' then
             -- EMPTY slot
@@ -292,6 +292,7 @@ begin
           op_r     <= OP_ADD;
         end if;
 
+        -- Pipelining is necessary for timing (lookup, then modify).
         if looking_r = '1' then
           for i in 0 to C_NUM_TABLES - 1 loop
             if rdata(i)(KEY_RANGE) = lookup_r and rdata(i)(C_VALID_BIT) = '1' then
@@ -305,8 +306,11 @@ begin
             end if;
           end loop;
           looking_r <= '0';
-          -- Pipelining is necessary for timing.
         elsif lookup_found = '1' then
+          -- MODIFY ORDER -> placed in order of priority for logic levels
+          --   EXEC    : subtracts the executed qty from the current order only
+          --   REPLACE : replaces the whole order
+          --   DELETE  : simply clears everything
           modify_we    <= '1';
           modify_wdata <= modify_func(
             op_r,
@@ -315,10 +319,6 @@ begin
             modify_r
             );
           lookup_found <= '0';
-          -- MODIFY ORDER -> placed in order of priority for logic levels
-          -- EXEC: subtracts the executed qty from the current order only
-          -- REPLACE: replaces the whole order
-          -- DELETE: simply clears everything
         else
           modify_we    <= '0';
           modify_waddr <= (others => '0');
@@ -326,47 +326,77 @@ begin
           modify_wsel  <= (others => '0');
         end if;
 
+        -- Logic to assert ADD and DELETE ops for REPLACE
         if op_r = OP_REPLACE and modify_we = '1' then
           replacing_r <= '1';
         else
           replacing_r <= '0';
         end if;
-        -- Logic to assert ADD and DELETION PLS ops for REPLACE
 
       end if;
     end if;
   end process lookup;
 
+  ------------------------------------------------------------------------------
+  -- Handshake / status
+  ------------------------------------------------------------------------------
   busy       <= busy_i;
   s_tready_i <= not (busy_i or looking_r or lookup_found);
 
-  -- !!NOTES
-
+  ------------------------------------------------------------------------------
+  -- READ ADDRESSES
+  -- All table reads are set to the address of the input key anticipating a
+  -- lookup (exc table 0). Unique piece of code -> functions as both a hash for
+  -- lookups for all tables and a hash for initial insertions at table 0.
+  -- For insertion logic -> read address for the current table is set to the
+  -- address of the key in the previous table.
+  ------------------------------------------------------------------------------
   g_raddr_i : for i in 0 to C_NUM_TABLES - 1 generate
     raddr_i(i) <= hash(key, i) when busy_i = '0' else
     hash(rdata(to_integer(table_cnt - 1))(KEY_RANGE), i);
   end generate g_raddr_i;
 
-  -- All table reads are set to the address of the input key anticipating a lookup (exc table 0)
-  -- Unique piece of code -> functions as both a hash for lookups for all tables and a hash for initial insertions at table 0
 
   g_raddr : for i in 0 to C_NUM_TABLES - 1 generate
     raddr(i) <= raddr_i(i);
   end generate g_raddr;
-  -- For insertion logic -> Read address for the current table is set to the address of the key in the previous table
 
+  ------------------------------------------------------------------------------
+  -- MUX for write ports
+  ------------------------------------------------------------------------------
   we_i    <= (insertion_we or modify_we);
   we      <= we_i;
   waddr   <= (insertion_waddr or modify_waddr);
   wdata_i <= (insertion_wdata or modify_wdata);
   wdata   <= wdata_i;
   wsel    <= (insertion_wsel or modify_wsel);
-  -- MUX for write ports
 
+  ------------------------------------------------------------------------------
+  -- MASTER OUTPUTS (to price level storage)
+  -- Asserted based on the operation being performed. Master outputs will be
+  -- ADD or DELETE op only -> this allows the price level storage module to
+  -- operate without storing order id, using side and qty only to write data.
+  -- As insertion and modify logic cannot operate simultaneously (FOR NOW), OR
+  -- gates are used to select either.
+  --
+  -- INSERTION : master output is just the data write to memory. evicting_r
+  --             de-asserts tvalid after the initial write, as any eviction
+  --             writes are already in the storage module.
+  -- DELETION  : once the lookup has found the order to delete, its contents
+  --             are written to lookup_store, which is passed to the master
+  --             output.
+  -- EXECUTE   : the execution packet ONLY contains the qty and price executed
+  --             (or deleted), so the master output is the incoming execution
+  --             message with a DELETE op.
+  -- REPLACE   : the original order is deleted and the new order added. An ADD
+  --             op is paired with the incoming message for the first master
+  --             output; the next is a DELETION (see above). Controlled by
+  --             replacing_r.
+  ------------------------------------------------------------------------------
   m_side <= side_store when op_r = OP_DELETE or replacing_r = '1' else
     insertion_wdata(C_VAL_W) or lookup_r(0);
 
-  m_price <= lookup_store(PRICE_RANGE) when op_r = OP_DELETE or replacing_r = '1' or op_r = OP_EXEC else --exec "E" doesnt contain a price
+  m_price <= lookup_store(PRICE_RANGE) when op_r = OP_DELETE or replacing_r = '1' or op_r = OP_EXEC else -- EXEC ("E") doesn't contain a price
     insertion_wdata(PRICE_RANGE) or modify_r(PRICE_RANGE);
 
   m_qty <= lookup_store(QTY_RANGE) when op_r = OP_DELETE or replacing_r = '1' else
@@ -376,23 +406,7 @@ begin
     OP_DELETE;
 
   m_tvalid <= modify_we or replacing_r or (insertion_we and (not evicting_r));
-  -- Master outputs asserted based on operation being performed. 
-  -- Master outputs will be ADD or DELETE op only -> this allows the price level storage module to operate without storing order id, using Side and Qty only to write data.
-  -- As insertion and modify logic cannot operate simultaneously (FOR NOW), or gates are used to select either.
-  ------------------------------------------------------------------------------
 
-  ---------------------------------------------------------
-  -- BREAKDOWN OF master outputs (to price level storage):
-  ---------------------------------------------------------
-  -- INSERTION : Master output is just the data write to memory. signal "evicting_r" de asserts tvalid after the initial write as any eviction writes are already in the storage module.
-  --
-  -- DELETION  : Once the lookup has found the order that needs to be deleted its contents are written to "lookup_store" which is then passed to the master output.
-  --
-  -- EXECUTE   : As the execution packet ONLY contains the qty and price executed (or deleted), master output is just the value of the incoming execution message with a DELETE op
-  -- 
-  -- REPLACE   : Replace is more complex than the other operations. The original order needs to be deleted and the new order added. An ADD op is paired with the incoming message for the first master output.
-  --                The following master output is simply another DELETION (see above). This logic is controlled by the "replacing_r" signal.
-  ------------------------------------------------------------------------------
-  ts_en <= (we_i and (not evicting_r)); --ts enable on first write only.
+  ts_en <= (we_i and (not evicting_r)); -- ts enable on first write only
 
 end architecture rtl;

@@ -1,3 +1,11 @@
+--------------------------------------------------------------------------------
+-- File        : time_counter.vhd
+-- Entity      : timestamp_counter
+-- Description : Free-running, wrapping WIDTH-bit cycle counter used as the
+--               shared timestamp source.
+-- Standard    : VHDL-2008
+--------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -31,4 +39,4 @@ begin
     count_o <= std_logic_vector(count);
  
 end architecture rtl;
- 
+ 

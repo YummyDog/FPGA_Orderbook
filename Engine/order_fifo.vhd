@@ -1,47 +1,16 @@
 --------------------------------------------------------------------------------
--- order_fifo
---
--- Elastic buffer between book_input_stage and order_book, with FCS gating.
---
--- Two columns of G_DEPTH entries, paired by index: column 0 holds the packed
--- command, column 1 holds the 2 bit FCS word for that command. Entry i of one
--- column belongs with entry i of the other. The columns are written from
--- independent sources and so fill independently, but they are consumed
--- together, which is what keeps the pairing in step.
---
---   FCS word : bit 0 = crc_complete, bit 1 = fcs_true
---              "11" = verdict arrived and good -> command is delivered
---              "01" = verdict arrived and bad  -> command is dumped
---              "00" = no verdict yet           -> command waits
---
--- A command reaches the master port only when its own FCS word is "11". If the
--- word is "01" the command is discarded in place: it is removed from the head
--- with its FCS word, m_tvalid is never asserted for it, and no master handshake
--- is involved. One command is dumped per clock.
---
--- Feedthrough is kept on both inputs. While the command column is empty the
--- slave payload is muxed straight to the master port, and while the FCS column
--- is empty the live fcs_* inputs are muxed straight into the gate. So a command
--- that arrives after its verdict, or a verdict that arrives after its command,
--- is handled the same cycle. When both arrive on the same cycle into empty
--- columns they also feed through, though that case is not required to.
---
--- m_tvalid is high whenever a command and a passing FCS word are both at the
--- head, from storage or from feedthrough. It never depends on m_tready. A
--- command leaves only on a full m_tvalid / m_tready handshake, or on a dump.
---
--- s_tready is tied high, so the FIFO cannot refuse a command, and there is no
--- backpressure on the FCS inputs either. If G_DEPTH is undersized the write is
--- dropped, stored contents are untouched, and the sticky overflow flag is
--- raised.
---
--- Storage is a register array shifted down on every read, so the head is always
--- slot 0 and no pointers or RAM are needed. Command fields are packed into one
--- std_logic_vector; the unsigned qty and signed price are cast on the way in.
---
--- Depth is any value >= 1, not just powers of two.
---
--- VHDL-2008
+-- File        : order_fifo.vhd
+-- Entity      : order_fifo
+-- Description : Elastic buffer between book_input_stage and order_book with
+--               FCS gating. Two paired columns: packed commands and their 2-bit
+--               FCS words (bit 0 = crc_complete, bit 1 = fcs_true).
+-- Notes       : - "11" delivers the command, "01" dumps it in place (one per
+--                 clock), "00" waits.
+--               - Feedthrough on both inputs when a column is empty.
+--               - s_tready tied high, no FCS backpressure; on overflow the
+--                 write is dropped and the sticky overflow flag set.
+--               - Shift-register storage (head always slot 0); any depth >= 1.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -97,16 +66,12 @@ entity order_fifo is
     overflow   : out   std_logic;  -- sticky: a command or a verdict was dropped
 
     ----------------------------------------------------------------------------
-    -- timestamping
+    -- Timestamping
     ----------------------------------------------------------------------------
     ts_en : out std_logic;
     ----------------------------------------------------------------------------
-    -- FCS result for the command these flags belong to.
-    --
-    -- fcs_complete is the strobe: one assertion enqueues one verdict into the
-    -- FCS column, and fcs_true / fcs_false are sampled with it. The sequencing
-    -- of these inputs is the source's business and is not policed here.
-    -- fcs_flags is the registered copy of the raw inputs, unchanged from before.
+    -- FCS result: fcs_complete enqueues one verdict (fcs_true / fcs_false
+    -- sampled with it); fcs_flags is a registered copy of the raw inputs
     ----------------------------------------------------------------------------
     fcs_complete : in    std_logic;
     fcs_true     : in    std_logic;
@@ -129,8 +94,7 @@ architecture rtl of order_fifo is
   end function f_clog2;
 
   ------------------------------------------------------------------------------
-  -- Packed command word. The op encoding derives from t_book_op itself, so
-  -- adding an operation to order_book_pkg needs no edit here.
+  -- Packed command word (op encoding derives from t_book_op)
   ------------------------------------------------------------------------------
   constant C_OP_W       : natural := maximum(1, f_clog2(t_book_op'pos(t_book_op'high) + 1));
 
@@ -144,7 +108,7 @@ architecture rtl of order_fifo is
   constant C_ORDER_ID_L : natural := C_BOOK_ID_L + s_book_id'length;
   constant C_OP_L       : natural := C_ORDER_ID_L + s_order_id'length;
 
-  -- _FLD suffix so these do not clash with the t_val ranges in order_book_pkg.
+  -- _FLD suffix avoids a clash with the t_val ranges in order_book_pkg
   subtype PRICE_FLD    is natural range C_QTY_L      - 1 downto C_PRICE_L;
   subtype QTY_FLD      is natural range C_BOOK_ID_L  - 1 downto C_QTY_L;
   subtype BOOK_ID_FLD  is natural range C_ORDER_ID_L - 1 downto C_BOOK_ID_L;
@@ -208,7 +172,7 @@ architecture rtl of order_fifo is
 begin
 
   ------------------------------------------------------------------------------
-  -- Pack. The only type conversion in the design.
+  -- Pack (the only type conversion in the design)
   ------------------------------------------------------------------------------
   s_word(OP_FLD)       <= std_logic_vector(to_unsigned(t_book_op'pos(s_op), C_OP_W));
   s_word(ORDER_ID_FLD) <= s_order_id;
@@ -220,8 +184,8 @@ begin
   s_word(C_UNDISC_B)   <= s_undisc;
   s_word(C_IMPLIED_B)  <= s_implied;
 
-  -- A verdict is enqueued on the fcs_complete strobe. fcs_false needs no bit of
-  -- its own: anything that completes without fcs_true is a failure.
+  -- A verdict is enqueued on the fcs_complete strobe; anything completing
+  -- without fcs_true is a failure
   fcs_event         <= fcs_complete;
   s_fcs(C_CPLT_B)   <= fcs_complete;
   s_fcs(C_TRUE_B)   <= fcs_true and fcs_complete;
@@ -232,8 +196,7 @@ begin
   fcs_full  <= '1' when fcs_count = G_DEPTH else '0';
 
   ------------------------------------------------------------------------------
-  -- Heads. The empty terms are the feedthrough: an empty column presents its
-  -- live input instead of slot 0.
+  -- Heads. An empty column presents its live input (feedthrough).
   ------------------------------------------------------------------------------
   s_tready <= '1';
 
@@ -248,8 +211,7 @@ begin
                                     and fcs_head(C_TRUE_B) = '0' else '0';
 
   ------------------------------------------------------------------------------
-  -- Gate. A command needs its own verdict before it can go anywhere, so an
-  -- unmatched head blocks the column behind it, by design.
+  -- Gate. A command waits for its own verdict, blocking the column behind.
   ------------------------------------------------------------------------------
   m_tvalid_i <= ord_val and fcs_pass;
   m_tvalid   <= m_tvalid_i;
@@ -270,10 +232,8 @@ begin
   fcs_wr_en <= fcs_push and ((not fcs_full) or fcs_pop);
 
   ------------------------------------------------------------------------------
-  -- Store. Shift down on a pop, so the oldest entry is always slot 0 and the new
-  -- entry goes on the end. The write follows the shift, so a same-cycle push and
-  -- pop resolves to the shifted position. Both columns use the same scheme with
-  -- their own counts, and pop together, which is what holds the pairing.
+  -- Store. Shift down on a pop (oldest always in slot 0); the write follows
+  -- the shift. Both columns pop together, which keeps them paired.
   ------------------------------------------------------------------------------
   p_fifo : process (clk) is
   begin
@@ -330,8 +290,7 @@ begin
           fcs_count <= fcs_count - 1;
         end if;
 
-        -- Accepted but no slot for it: the entry is gone and the two columns are
-        -- out of step from here on. Cleared by reset only.
+        -- Accepted with no free slot: columns are now out of step (reset only)
         if (ord_push = '1' and ord_wr_en = '0')
           or (fcs_push = '1' and fcs_wr_en = '0') then
           overflow_r <= '1';
@@ -342,7 +301,7 @@ begin
   end process p_fifo;
 
   ------------------------------------------------------------------------------
-  -- Raw FCS inputs, registered. Kept for whatever monitors them downstream.
+  -- Raw FCS inputs, registered for downstream monitors
   ------------------------------------------------------------------------------
   p_fcs : process (clk) is
   begin

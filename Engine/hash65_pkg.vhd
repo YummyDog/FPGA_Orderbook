@@ -1,74 +1,18 @@
 --------------------------------------------------------------------------------
--- hash65_pkg
---
--- C_NUM_TABLES independent hash functions, 65-bit key -> C_ADDR_W-bit address.
---
--- KEY LAYOUT
---
---     bit 64      63                                          0
---    +--------+----------------------------------------------+
---    |  side  |                  order_id                    |
---    +--------+----------------------------------------------+
---
--- Order IDs are unique only within an order book AND side (spec 2.6), so a buy
--- and a sell order can legitimately carry the same numeric ID. Folding side
--- into the key is what keeps them distinct - drop it and the two become the
--- same key, which the table cannot tell apart at all. That is a duplicate key
--- rather than a hash collision, and no amount of hashing recovers from it.
---
--- Use make_key() rather than concatenating by hand, so the bit position is
--- defined in one place.
---
--- Requires C_KEY_W = 65 in ram_pkg. Multi-symbol would extend this to 97 bits
--- with order_book_id, or better, to 65 + log2(symbols) via a symbol index -
--- the construction below is width-agnostic either way.
---
--- HOW IT WORKS
---
--- Each output bit is the XOR of a selected subset of the key bits:
---
---     h(b) = XOR of ( key AND mask(table)(b) )
---
--- A linear map over GF(2) - an XOR tree, nothing more. Different masks give
--- different, uncorrelated hashes, which is the property multiple cuckoo tables
--- need. A plain shift would NOT give this: shifting is a bijection, so keys
--- colliding in one table would systematically collide in the next.
---
--- SIDE IS TREATED AS AN ORDINARY KEY BIT
---
--- Deliberately. XORing side into one output bit would put a buy order and its
--- same-ID sell counterpart in adjacent slots in every table - correlated
--- placement, and a wasted opportunity. Letting bit 64 participate in the mask
--- like any other bit sends them to unrelated addresses in all tables.
---
--- MASK CONSTRUCTION
---
--- Two properties, both deliberate:
---
---   1. The upper bits of each row come from a deterministic xorshift sequence,
---      giving roughly half ones spread across the key, different for every
---      (table, output bit) pair. Every key bit - including side - influences
---      the result, and the tables disagree about which keys collide.
---
---   2. The low C_ADDR_W bits of row b are one-hot at bit b. Restricted to
---      those columns the matrix is the identity, so the rows are linearly
---      independent by construction. A full-rank linear map is exactly
---      balanced: over uniform keys every address is equally likely.
---
--- Property 2 also means the low C_ADDR_W key bits pass through unmixed, XORed
--- with a function of the upper bits. For ASX order IDs, whose low word looks
--- like a dense counter, that is desirable - sequential IDs spread across all
--- addresses rather than clumping.
---
--- COST
---
--- C_NUM_TABLES * C_ADDR_W XOR trees, each reducing about (65 - C_ADDR_W)/2 + 1
--- terms - roughly 31 at C_ADDR_W = 4. A 31-input XOR is two LUT6 levels, so
--- four tables is 16 trees and about 110 LUTs. At C_ADDR_W = 12 it is 48 trees
--- and roughly 350 LUTs, still depth 2. Combinational, single cycle,
--- comfortable at 156.25 MHz.
---
--- VHDL-2008
+-- File        : hash65_pkg.vhd
+-- Package     : hash65_pkg
+-- Description : C_NUM_TABLES independent hash functions mapping the 65-bit key
+--               (side & order_id) to a C_ADDR_W-bit table address.
+-- Notes       : - Key = side(1) & order_id(64); IDs are unique only per book
+--                 and side. Build keys with make_key().
+--               - Each address bit is the XOR of key bits selected by a mask
+--                 (linear over GF(2)). Mask rows: xorshift upper bits + one-hot
+--                 low bits, so every map is full rank and balanced, and the
+--                 tables disagree on collisions.
+--               - Cost: C_NUM_TABLES * C_ADDR_W XOR trees, ~2 LUT levels,
+--                 single cycle.
+--               - Requires C_KEY_W = 65 in ram_pkg.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -94,10 +38,8 @@ package hash65_pkg is
   function key_side     (k : t_key) return std_logic;
 
   ------------------------------------------------------------------------------
-  -- Use the low key bits directly for table 0 instead of an XOR tree.
-  --
-  -- Only correct if the low C_ADDR_W bits of the order ID are well
-  -- distributed - true for a dense counter, false for anything sparse.
+  -- Use the low key bits directly for table 0 instead of an XOR tree (only
+  -- valid if the low order-ID bits are well distributed)
   ------------------------------------------------------------------------------
   constant C_HASH_T0_IDENTITY : boolean := false;
 
@@ -105,31 +47,20 @@ package hash65_pkg is
   type t_mask_tables is array (0 to C_NUM_TABLES-1) of t_mask_rows;
 
   ------------------------------------------------------------------------------
-  -- Deferred constant: declared here, given its value in the package body.
-  --
-  -- It cannot be initialised here. A constant in a package DECLARATION is
-  -- elaborated before the package body exists, so calling build_masks at this
-  -- point would use a subprogram whose body has not been elaborated - illegal
-  -- per LRM 14.4.2. Deferring moves the initialisation into the body, after
-  -- build_masks is available.
+  -- Deferred constant, given its value in the package body (build_masks
+  -- cannot be called before the body is elaborated, LRM 14.4.2)
   ------------------------------------------------------------------------------
   constant C_HASH_MASK : t_mask_tables;
 
   ------------------------------------------------------------------------------
-  -- XOR-reduce a vector to a single bit.
-  --
-  -- VHDL-2008 has a unary "xor" operator that does this, but it is spelled out
-  -- here so the tree is visible and the code survives a tool with patchy 2008
-  -- support.
+  -- XOR-reduce a vector to a single bit (explicit, not the 2008 unary xor)
   ------------------------------------------------------------------------------
   function xor_reduce (v : std_logic_vector) return std_logic;
 
   -- Address of key in one table
   function hash (key : t_key; tbl : natural) return t_addr;
 
-  -- Every table's address at once. Feeds ram_array's raddr directly, for both
-  -- the parallel lookup path and fixed-order insertion (which uses one element
-  -- at a time, indexed by the table counter).
+  -- Every table's address at once (feeds ram_array raddr)
   function hash_all (key : t_key) return t_addr_set;
 
 end package hash65_pkg;
@@ -137,6 +68,8 @@ end package hash65_pkg;
 
 package body hash65_pkg is
 
+  ------------------------------------------------------------------------------
+  -- Build a key from its parts
   ------------------------------------------------------------------------------
   function make_key (order_id : std_logic_vector(C_ORDER_ID_W-1 downto 0);
                      side     : std_logic) return t_key is
@@ -155,10 +88,8 @@ package body hash65_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Deterministic bit source for the masks.
-  --
-  -- Marsaglia's 64-bit xorshift. Used only at elaboration to fill constants -
-  -- no hardware is generated for it.
+  -- Deterministic bit source for the masks (Marsaglia 64-bit xorshift,
+  -- elaboration only)
   ------------------------------------------------------------------------------
   function xorshift64 (x : unsigned(63 downto 0)) return unsigned is
     variable v : unsigned(63 downto 0) := x;
@@ -170,7 +101,7 @@ package body hash65_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Mask generation. Local to the body - nothing outside needs to call it.
+  -- Mask generation (local to the body)
   ------------------------------------------------------------------------------
   function build_masks return t_mask_tables is
     variable m : t_mask_tables;
@@ -180,16 +111,13 @@ package body hash65_pkg is
     for t in 0 to C_NUM_TABLES-1 loop
       for b in 0 to C_ADDR_W-1 loop
 
-        -- Upper bits: one xorshift draw per bit, so the row is independent of
-        -- key width and of every other row. Bit 64 (side) is drawn like any
-        -- other, which is what keeps buy and sell placements uncorrelated.
+        -- Upper bits: one xorshift draw per bit (side included)
         for i in C_KEY_W-1 downto 0 loop
           s    := xorshift64(s);
           v(i) := s(0);
         end loop;
 
-        -- Low C_ADDR_W bits: one-hot at b. Guarantees the rows are linearly
-        -- independent, hence the map is full rank and balanced.
+        -- Low C_ADDR_W bits: one-hot at b (full rank, balanced)
         v(C_ADDR_W-1 downto 0) := (others => '0');
         v(b)                   := '1';
 
@@ -200,11 +128,12 @@ package body hash65_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- Completion of the deferred constant. build_masks is elaborated by this
-  -- point, so the call is legal here where it was not in the declaration.
+  -- Completion of the deferred constant
   ------------------------------------------------------------------------------
   constant C_HASH_MASK : t_mask_tables := build_masks;
 
+  ------------------------------------------------------------------------------
+  -- XOR-reduce
   ------------------------------------------------------------------------------
   function xor_reduce (v : std_logic_vector) return std_logic is
     variable acc : std_logic := '0';
@@ -216,10 +145,8 @@ package body hash65_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- h(b) = parity of the key bits selected by mask row b.
-  --
-  -- Synthesises to C_ADDR_W independent XOR trees. The AND is free: a masked
-  -- bit is simply not wired into the tree.
+  -- h(b) = parity of the key bits selected by mask row b (one XOR tree per
+  -- address bit)
   ------------------------------------------------------------------------------
   function hash (key : t_key; tbl : natural) return t_addr is
     variable h : t_addr;
@@ -240,15 +167,8 @@ package body hash65_pkg is
   end function;
 
   ------------------------------------------------------------------------------
-  -- All tables in parallel.
-  --
-  -- On lookup every element is used: the key may rest anywhere, so all
-  -- candidate slots are read and compared at once.
-  --
-  -- On fixed-order insertion only one element is used per hop - but note the
-  -- key changes at every hop. Hop 1 needs hash_all(victim)(1), not
-  -- hash_all(original_key)(1), so this must be recomputed from the key
-  -- currently in flight rather than latched once at the start.
+  -- All tables in parallel. On insertion recompute from the key in flight
+  -- at every hop (the victim's hash, not the original key's).
   ------------------------------------------------------------------------------
   function hash_all (key : t_key) return t_addr_set is
     variable a : t_addr_set;

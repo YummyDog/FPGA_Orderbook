@@ -1,25 +1,12 @@
 --------------------------------------------------------------------------------
--- udp_parser_pkg
---
--- Field-bus layout for the UDP stage of the market-data header parser
--- pipeline.
---
--- UDP fields are appended ABOVE everything received from upstream, so on
--- every bus from this stage onwards:
---
---     bits [129:0]                       Ethernet   (130 bits)
---     bits [293:130]                     IPv4       (164 bits)
---     bits [359:294]                     UDP        ( 66 bits)
---                                                   ----------
---                                        total       360 bits
---
--- Ethernet and IPv4 accessors keep working unchanged on the wider bus,
--- because neither slice ever moves.
---
--- Byte order: multi-byte fields are stored in wire order, first byte on the
--- wire in the most significant position.
---
--- VHDL-2008
+-- File        : udp_parser_pkg.vhd
+-- Package     : udp_parser_pkg
+-- Description : Field-bus layout (widths, offsets, accessors) for the UDP stage
+--               of the header parser pipeline.
+-- Notes       : - Bus layout: [129:0] Ethernet, [293:130] IPv4, [359:294] UDP
+--                 (66 bits); 360 bits total.
+--               - Multi-byte fields are in wire order (first byte in the MSBs).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -31,8 +18,7 @@ use work.ipv4_parser_pkg.all;
 package udp_parser_pkg is
 
   ------------------------------------------------------------------------------
-  -- Field widths. The UDP header is exactly 64 bits and every bit is carried,
-  -- plus 2 informational status bits.
+  -- Field widths (full 64-bit header + 2 status bits)
   ------------------------------------------------------------------------------
   constant C_UDP_SRCPORT_W : natural := 16;
   constant C_UDP_DSTPORT_W : natural := 16;

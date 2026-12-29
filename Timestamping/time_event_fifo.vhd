@@ -1,14 +1,16 @@
 --------------------------------------------------------------------------------
--- time_event_fifo
--- 4-source event FIFO with a registered AXI-Stream style output.
--- Events arriving in the same clock are stacked price, order, input, fifo;
--- output order is first in, first out.
--- event_type: price "00", order "01", input "10", fifo "11".
--- Each event stores the value of timestamp on the edge it is sampled.
--- m_payload (87 bits, MSB first): event_type(2) op(2) data(64) side(1) ts(18).
--- Latency: 1 clock (event sampled on an edge is on the output after that edge).
--- Throughput: 1 beat per clock. Overflow is not handled.
+-- File        : time_event_fifo.vhd
+-- Entity      : time_event_fifo
+-- Description : 4-source timestamped event FIFO with a registered AXI-Stream
+--               style output. Same-cycle events are stacked in priority order
+--               price, order, input, fifo; output is first in, first out.
+-- Notes       : - event_type: price "00", order "01", input "10", fifo "11".
+--               - m_payload (87 bits, MSB first): event_type(2) op(2) data(64)
+--                 side(1) ts(18).
+--               - Latency 1 clock, 1 beat per clock. Overflow is not handled.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;
@@ -131,7 +133,7 @@ begin
     report "time_event_fifo: DEPTH must be a power of two and >= 8"
     severity failure;
 
-  -- Index = priority (0 highest).ee
+  -- Index = priority (0 highest)
   in_v     <= fifo_valid & input_valid & order_valid & price_valid;
   in_pl(0) <= "00" & price_op & price_data & price_side & timestamp;
   in_pl(1) <= "01" & order_op & order_data & order_side & timestamp;

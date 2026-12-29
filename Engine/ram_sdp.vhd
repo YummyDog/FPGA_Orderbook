@@ -1,39 +1,14 @@
 --------------------------------------------------------------------------------
--- ram_sdp
---
--- Simple dual-port RAM: one write port, one read port, both on the same clock.
--- Inferred from a plain signal array, so it maps to whatever the target part
--- offers without naming a vendor primitive.
---
--- Matches the AMD UG901 simple dual-port template. "Simple dual-port" means
--- one port only ever writes and the other only ever reads - what a cuckoo
--- table needs, and cheaper than a true dual-port where both do both.
---
--- READ LATENCY IS ONE CYCLE by default. rdata is registered, so the value for
--- the address presented on cycle N appears on cycle N+1. An unregistered read
--- would stop block RAM inferring at all and put the whole memory array in the
--- combinational path.
---
--- Setting G_OUT_REG adds a second register stage, making it TWO cycles. That
--- is the standard way to close timing on deep cascaded BRAM, where the tool
--- inserts an output mux per doubling beyond one tile. Note this is a design
--- change, not a free knob: every index offset in the engine's FSM assumes the
--- latency, so C_READ_LATENCY in ram_pkg has to be honoured downstream.
---
--- READ-DURING-WRITE RETURNS OLD DATA. If waddr = raddr on the same cycle with
--- we high, rdata gives the pre-write contents, because the read is scheduled
--- from the signal's pre-update value. This is READ_FIRST behaviour, supported
--- for SDP with a common clock, and it is what lets back-to-back operations on
--- one key work without a forwarding path - provided the engine holds off the
--- second until the first write commits.
---
--- G_RAM_STYLE is passed to Vivado as a hint. It is a vendor attribute but
--- attribute declarations are ignored by tools that do not recognise them, so
--- this stays portable in a way that instantiating XPM_MEMORY would not.
--- Useful for a sweep: forcing "block" versus "distributed" at a size where
--- the tool would choose differently isolates one variable.
---
--- VHDL-2008
+-- File        : ram_sdp.vhd
+-- Entity      : ram_sdp
+-- Description : Inferred simple dual-port RAM (one write port, one read port,
+--               common clock), following the AMD UG901 SDP template.
+-- Notes       : - Read latency 1 cycle (2 with G_OUT_REG); must match
+--                 C_READ_LATENCY in ram_pkg.
+--               - Read-during-write returns old data (READ_FIRST).
+--               - G_RAM_STYLE is passed to Vivado as a ram_style hint.
+--               - Memory is initialised for simulation only.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -72,12 +47,7 @@ architecture rtl of ram_sdp is
 
   type t_ram is array (0 to C_DEPTH-1) of std_logic_vector(G_DATA_W-1 downto 0);
 
-  -- Initialised for simulation only. Real block RAM contents after
-  -- configuration are part-dependent, so nothing downstream should assume the
-  -- memory starts cleared.
-  --
-  -- At large depths this initialiser is also the thing that makes elaboration
-  -- slow - it is a per-element assignment across C_DEPTH * G_DATA_W bits.
+  -- Initialised for simulation only; hardware contents are not guaranteed
   signal ram : t_ram := (others => (others => '0'));
 
   attribute ram_style : string;
@@ -88,9 +58,7 @@ architecture rtl of ram_sdp is
 begin
 
   ------------------------------------------------------------------------------
-  -- No reset on the memory array. Resetting thousands of RAM bits would force
-  -- the synthesiser to build registers instead of a memory, and no FPGA block
-  -- RAM has a reset on its contents anyway.
+  -- Memory array (no reset, so it infers as block RAM)
   ------------------------------------------------------------------------------
   p_ram : process (clk) is
   begin
@@ -108,9 +76,7 @@ begin
   end process p_ram;
 
   ------------------------------------------------------------------------------
-  -- Optional second stage. Kept as a separate register rather than folded in,
-  -- so the synthesiser can absorb it into the BRAM's own output register
-  -- rather than building fabric flops.
+  -- Optional output register (absorbed into the BRAM output register)
   ------------------------------------------------------------------------------
   gen_out_reg : if G_OUT_REG generate
     p_out : process (clk) is

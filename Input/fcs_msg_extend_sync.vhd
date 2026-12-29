@@ -1,16 +1,16 @@
 --------------------------------------------------------------------------------
--- fcs_msg_extend_sync
---
--- Single-clock version of fcs_msg_extend: no CDC, the FCS result and the
--- message count are already in this clock domain.
---
--- Stretches crc_complete / fcs_true / fcs_false to msg_count cycles. The FCS
--- result and msg_count_valid are paired in arrival order, one of each per
--- packet; whichever arrives first is held until the other arrives.
--- Consecutive results may run back-to-back with no low cycle between them.
--- pair_err pulses if a second result or count arrives while one is still
--- waiting for its partner (the newer one is discarded).
+-- File        : fcs_msg_extend_sync.vhd
+-- Entity      : fcs_msg_extend_sync
+-- Description : Single-clock version of fcs_msg_extend. Stretches crc_complete
+--               / fcs_true / fcs_false to msg_count cycles.
+-- Notes       : - Result and count are paired in arrival order; whichever
+--                 arrives first is held until its partner arrives.
+--               - Back-to-back results may run with no low cycle between them.
+--               - pair_err pulses if a second result or count arrives while one
+--                 is still waiting (the newer one is discarded).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
+
 library ieee;
 use ieee.std_logic_1164.all;
 use ieee.numeric_std.all;

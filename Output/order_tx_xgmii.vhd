@@ -1,29 +1,16 @@
 --------------------------------------------------------------------------------
--- order_tx_xgmii
---
--- Builds one UDP/IPv4/Ethernet frame per accepted AXI-Stream transfer and
--- drives it out on a 64-bit XGMII bus, preamble and SFD included, FCS appended,
--- followed by the interpacket gap.
---
--- Everything editable (addresses, ports, payload layout) is in order_tx_pkg.
---
--- Slave side is plain AXI-Stream: one transfer (tvalid and tready both high on
--- a rising edge) carries the whole payload and launches one frame. tready is
--- registered, low in reset, low from the cycle after a transfer until the
--- interpacket gap has been sent, and never waits for tvalid. The preamble beat
--- goes out one cycle after the transfer.
---
--- Frame on the wire:
---   beat 0        S 55 55 55 55 55 55 D5
---   beats 1..N    Ethernet + IPv4 + UDP + payload  (N = C_WORDS)
---   beat N+1      FCS[4] T I I I
---   then          G_IPG_WORDS idle beats
---
--- The payload padding in the package makes the pre-FCS length a multiple of 8,
--- so the CRC is complete and registered before the FCS beat is driven. No
--- combinational CRC tail, no straddled beat.
---
--- VHDL-2008
+-- File        : order_tx_xgmii.vhd
+-- Entity      : order_tx_xgmii
+-- Description : Builds one UDP/IPv4/Ethernet frame per accepted AXI-Stream
+--               transfer and drives it on 64-bit XGMII with preamble/SFD,
+--               appended FCS and interpacket gap.
+-- Notes       : - Frame: beat 0 = S 55 55 55 55 55 55 D5; beats 1..C_WORDS =
+--                 headers + payload; then FCS[4] T I I I; then G_IPG_WORDS
+--                 idle beats.
+--               - tready is registered, low in reset and from the cycle after
+--                 a transfer until the gap has been sent.
+--               - Frame contents are defined in order_tx_pkg.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -33,8 +20,7 @@ library ieee;
 
 entity order_tx_xgmii is
   generic (
-    -- Idle beats after the terminate beat. The terminate beat already carries
-    -- 3 idle bytes, so 2 gives a 19-byte gap; 1 still meets the 12-byte minimum.
+    -- Idle beats after /T/ (2 -> 19-byte gap; 1 still meets the 12-byte min)
     G_IPG_WORDS : positive := 2
   );
   port (
@@ -110,12 +96,14 @@ architecture rtl of order_tx_xgmii is
 begin
 
   ------------------------------------------------------------------------------
-  -- The frame, built combinationally from the sampled payload. Only the eleven
-  -- payload bytes vary; everything else folds to constants.
+  -- Frame built combinationally from the sampled payload (only the payload
+  -- bytes vary; everything else folds to constants)
   ------------------------------------------------------------------------------
   frame_c <= f_frame(payload_r);
   word_c  <= f_word(frame_c, idx);
 
+  ------------------------------------------------------------------------------
+  -- Transmit state machine
   ------------------------------------------------------------------------------
   process (clk) is
   begin

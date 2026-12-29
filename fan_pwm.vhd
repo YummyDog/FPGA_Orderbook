@@ -1,26 +1,13 @@
 --------------------------------------------------------------------------------
--- fan_pwm
---
--- Fan PWM for the block design (add as a Module Reference).
---
--- Runs on the board's free-running 25 MHz oscillator, not on the GT clock, so
--- the fan spins as soon as the FPGA is configured - even if the transceiver
--- reference clock is missing or the PCS never comes out of reset.
---
--- PWM frequency 25 kHz: the Intel 4-wire fan spec asks for 21-28 kHz, and
--- anything above ~20 kHz is inaudible if the pin is instead switching fan
--- power through a transistor. (The old 1 kHz was below the 4-wire range and
--- whines on a switched fan.)
---
--- 1000 steps per period (0.1 % resolution) at 25 MHz / 25 kHz.
---
--- Duty is a generic for now. 100 % gives a constant "on" level with no
--- toggling. Any non-zero duty below G_MIN_DUTY_PCT is raised to it, since most
--- fans stall or fail to start below ~20-30 %.
---
--- No reset: the counter and output start from their configuration values.
---
--- VHDL-93 / VHDL-2008
+-- File        : fan_pwm.vhd
+-- Entity      : fan_pwm
+-- Description : Fixed-duty 25 kHz fan PWM (0.1 % resolution) for the block
+--               design. Clocked from the board's free-running 25 MHz
+--               oscillator, so the fan runs as soon as the FPGA is configured,
+--               independent of the GT clock.
+-- Notes       : - Any non-zero duty below G_MIN_DUTY_PCT is raised to it.
+--               - No reset; counter and output start from initial values.
+-- Standard    : VHDL-93 / VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;

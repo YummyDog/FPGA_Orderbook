@@ -1,55 +1,18 @@
 --------------------------------------------------------------------------------
--- book_input_stage
---
--- Normalises one decoded ITCH message into a book command.
---
--- ============================================================================
--- WHAT CHANGED
--- ============================================================================
--- This stage no longer sees message bytes. itch_parser now frames, extracts
--- and field-decodes, and hands over a msg_fields bus in the C_FLD_* layout
--- from itch_parser_pkg. So the beat counter, the 320-bit assembly buffer, the
--- per-lane merge mux and the emit-beat table are all gone, and with them the
--- rule that a message occupied three to five beats.
---
--- What is left is pure semantics: narrow the quantity, decode the side byte,
--- pull the two exchange-order-type bits, and decide whether the price may
--- reach the book. One combinational level plus the output register.
---
--- ============================================================================
--- ONE MESSAGE PER CYCLE
--- ============================================================================
--- itch_parser can retire at most one message per cycle - the shortest in-scope
--- type is D at 18 + 2 = 20 wire bytes, so no two can complete in one 8-byte
--- beat - and this stage is a single register stage with no state. So it
--- accepts a message every cycle and needs no buffering.
---
--- m_tvalid is high for exactly one cycle per accepted command and there is no
--- m_tready: order_fifo's s_tready is hardwired high. A consumer that can stall
--- needs a holding register in front of it.
---
--- ============================================================================
--- SEMANTIC NORMALISATION - unchanged from decode_book_msg
--- ============================================================================
---   * QUANTITY is absolute on A/U but an executed DELTA on E. The op field
---     tells downstream which. Narrowed 64 -> 32 with saturation.
---
---   * PRICE is the order's book price on A/U. px_valid is held low on every
---     EXEC: E carries no price field at all, so the resting price can only
---     come from the order table.
---
---   * EXCHANGE ORDER TYPE exists only on A/U, so undisc and implied must be
---     captured at add/replace time and stored in the order record. They are
---     unrecoverable at execution time.
---
---   * SIDE is an ASCII byte. Anything other than 'B' or 'S' drops the message
---     and pulses stat_bad_side.
---
--- F and C are out of scope upstream and are not accepted here either. If they
--- are re-enabled in itch_parser, add them to f_is_scoped and to the op case -
--- F behaves exactly like A, and C like E.
---
--- VHDL-2008
+-- File        : book_input_stage.vhd
+-- Entity      : book_input_stage
+-- Description : Normalises one decoded ITCH message (msg_fields from
+--               itch_parser) into a book command: narrows quantity, decodes
+--               side, extracts the exchange-order-type bits and gates price.
+--               One combinational level plus the output register.
+-- Notes       : - Accepts one message per cycle, no buffering; m_tvalid is a
+--                 one-cycle pulse with no m_tready.
+--               - Quantity absolute on A/U, delta on E; px_valid low on EXEC.
+--               - A side byte other than 'B'/'S' drops the message and pulses
+--                 stat_bad_side.
+--               - F and C are out of scope (add to f_is_scoped and the op case
+--                 if re-enabled upstream).
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -61,10 +24,7 @@ library ieee;
 
 entity book_input_stage is
   generic (
-    -- Instrument this engine instance tracks; all other order books dropped.
-    --
-    -- A natural rather than a vector so it can be overridden from the
-    -- simulator command line (nvc -e -gG_ORDER_BOOK_ID=85603).
+    -- Instrument tracked by this engine; all other order books dropped
     G_ORDER_BOOK_ID : natural := 85603
   );
   port (
@@ -104,8 +64,8 @@ end entity book_input_stage;
 architecture rtl of book_input_stage is
 
   ------------------------------------------------------------------------------
-  -- C_TYPE_* is declared in BOTH order_book_pkg and itch_parser_pkg, so with
-  -- both use clauses neither is directly visible. Bind once by selected name.
+  -- C_TYPE_* exists in both order_book_pkg and itch_parser_pkg; bind once
+  -- by selected name
   ------------------------------------------------------------------------------
   constant K_A : std_logic_vector(7 downto 0) := work.itch_parser_pkg.C_TYPE_A;
   constant K_U : std_logic_vector(7 downto 0) := work.itch_parser_pkg.C_TYPE_U;
@@ -155,7 +115,7 @@ architecture rtl of book_input_stage is
 begin
 
   ------------------------------------------------------------------------------
-  -- Field extraction. All of these are plain slices of the incoming bus.
+  -- Field extraction (plain slices of the incoming bus)
   ------------------------------------------------------------------------------
   side_b <= itch_side(s_fields);
   qty64  <= itch_quantity(s_fields);
@@ -174,8 +134,7 @@ begin
   side_ok <= '1' when (side_b = C_SIDE_BUY or side_b = C_SIDE_SELL) else '0';
 
   ------------------------------------------------------------------------------
-  -- Narrow the 64-bit wire quantity, saturating rather than truncating so an
-  -- out-of-range value cannot silently become a small one.
+  -- Narrow the 64-bit wire quantity to 32 bits, saturating
   ------------------------------------------------------------------------------
   qty_ovf <= '1' when qty64(63 downto 32) /= (63 downto 32 => '0') else '0';
   qty32   <= (others => '1') when qty_ovf = '1' else unsigned(qty64(31 downto 0));
@@ -187,7 +146,7 @@ begin
   accept_c <= s_valid and scoped and book_hit and side_ok;
 
   ------------------------------------------------------------------------------
-  -- Output register. The default assignment keeps m_tvalid a one-cycle pulse.
+  -- Output register (m_tvalid is a one-cycle pulse)
   ------------------------------------------------------------------------------
   p_reg : process (clk) is
   begin
@@ -250,8 +209,7 @@ begin
 
         elsif s_valid = '1' and scoped = '1' and book_hit = '1'
               and side_ok = '0' then
-          -- Our instrument, but the side byte was not 'B' or 'S'. Dropping it
-          -- desynchronises the book, so surface it rather than swallowing it.
+          -- Our instrument but an unrecognised side byte: surface it
           r_bad_side <= '1';
         end if;
 

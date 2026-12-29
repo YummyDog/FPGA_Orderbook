@@ -1,79 +1,21 @@
 --------------------------------------------------------------------------------
--- level_band_pkg / level_pkg
---
--- Single source of truth for the price level tables' geometry and slot layout.
--- Stands alongside ram_pkg, which does the same job for the cuckoo order table.
--- The two structures share ram_sdp and nothing else.
---
--- THREE PACKAGES, ONE FILE
---
--- level_pkg's header needs the total level count to size its subtypes, and that
--- count is computed by a function from the band table. A function body lives in
--- a package body, which elaborates AFTER the header that would call it - so a
--- package cannot use its own function to build its own constants. The band
--- table and its builder therefore live in level_band_pkg, which is fully
--- elaborated first. Both stay in this file, so the configuration is still one
--- edit in one place.
---
--- Downstream files want all three:
---     use work.level_cfg_pkg.all;  use work.level_band_pkg.all;  use work.level_pkg.all;
---
--- DIRECT MAPPED, NOT WINDOWED
---
--- Every legal ASX price up to the cap owns a dedicated slot for the life of the
--- session. There is no base_price register, no sliding window, no rebase, and
--- no out-of-window failure mode. The map from price to slot is fixed at
--- synthesis and never moves.
---
--- The reason this fits is that the legal price space is far smaller than the
--- raw price space. ASX quotes on a tick that widens with price, so above $2
--- only one price in ten is ever legal. Folding the tick into the index
--- compresses the space ~97x, turning 1,000,000 raw units into ~10,000 levels.
---
--- Indexing on the raw price instead is the silent killer here: a table
--- addressed by price units holds one usable level per tick, so a 16k-deep table
--- would carry ~1,600 real levels and three quarters of its slots would be
--- unreachable. The low bits of a quantised price are structure, not
--- information, and the band map is what removes them.
---
--- BAND MAP
---
--- From the ASX price step schedule for equities and redeemable preference
--- securities:
---
---     market price            minimum bid
---     up to 10c               0.1c
---     10c up to $2.00         0.5c
---     $2.00 and above         1c
---
--- Laid end to end in index space, each band starting where the previous
--- finished
---
---     band 0   $0.000 - $0.10     0.1c        100 levels   base      0
---     band 1   $0.100 - $2.00     0.5c        380 levels   base    100
---     band 2   $2.000 - $100.00   1.0c      9,800 levels   base    480
---                                          ----------
---                                          10,280 levels
---
--- The index is strictly monotone in price across the joins, which is what the
--- top-of-book priority encoder needs - it reads position, so position must be
--- price order. The map is also bijective over the legal prices, so the reverse
--- direction recovers an exact price from an index with one constant multiply.
---
--- Bands 0 and 1 cost 480 levels between them, under 5% of the table. A given
--- instrument will almost certainly live entirely in band 2 and never touch
--- them, but carrying all three costs almost nothing and keeps the design
--- instrument-agnostic rather than tied to one price range.
---
--- THE CAP IS THE ONE REAL CONSTRAINT
---
--- ASX permits prices to $99,999,990, which is ten million levels. Not mappable
--- at any slot width, so a bound is unavoidable. The difference from a windowed
--- design is that this bound is a synthesis-time constant rather than a runtime
--- register: nothing rebases, and a price above the cap is a hard error that
--- should never fire rather than a routine event to be handled.
---
--- VHDL-2008
+-- File        : level_pkg.vhd
+-- Package     : level_cfg_pkg, level_band_pkg, level_pkg
+-- Description : Geometry, slot layout and price <-> index map for the direct-
+--               mapped price level tables (the level-table counterpart of
+--               ram_pkg). Every legal ASX price below the cap owns a fixed slot;
+--               there is no window or rebase.
+-- Notes       : - Three packages in one file so the band table can be built by a
+--                 function before level_pkg sizes its subtypes. Use all three:
+--                   use work.level_cfg_pkg.all;  use work.level_band_pkg.all;
+--                   use work.level_pkg.all;
+--               - ASX tick bands, laid end to end in index space:
+--                   band 0  $0.000 - $0.10    0.1c     100 levels  base   0
+--                   band 1  $0.100 - $2.00    0.5c     380 levels  base 100
+--                   band 2  $2.000 - $100.00  1.0c   9,800 levels  base 480
+--                 Index is strictly monotone and bijective over legal prices.
+--               - The cap (C_LVL_MAX_CENT) is a synthesis-time bound.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -87,46 +29,20 @@ package level_cfg_pkg is
   -- CONFIGURATION - price units, cap, and the bands
   ------------------------------------------------------------------------------
 
-  -- Price units per cent on the wire.
-  --
-  -- 10 means the feed carries 1/1000 of a dollar, so the finest ASX step (0.1c)
-  -- is one unit. If the ITCH price field is in 1/10000 of a dollar, set this to
-  -- 100 - the band table below is expressed in cents and scales automatically,
-  -- and the level count is unchanged.
-  --
-  -- CONFIRM THIS AGAINST THE ITCH PRICE FIELD DEFINITION. It is the one
-  -- constant here that cannot be derived and that silently breaks the map if
-  -- wrong. With no legality check left, an off-by-ten does not announce
-  -- itself: every price simply lands on the wrong level, or on level 0 if it
-  -- now falls outside the bands entirely.
+  -- Price units per cent on the wire (10 = 1/1000 dollar; 100 = 1/10000).
+  -- CONFIRM AGAINST THE ITCH PRICE FIELD DEFINITION - a wrong value silently
+  -- maps every price to the wrong level.
   constant C_PX_PER_CENT : positive := 10;
 
-  -- Highest supported price, in cents, exclusive. $100.00.
-  --
-  -- This sets the table depth almost single-handedly, since band 2 is 95% of
-  -- the levels. Sizing guide, both sides and both read-port replicas included:
-  --
-  --     $20  ->   2,280 levels,  0.30 Mbit
-  --     $50  ->   5,280 levels,  0.69 Mbit
-  --     $100 ->  10,280 levels,  1.34 Mbit
-  --     $250 ->  25,280 levels,  3.28 Mbit
-  --     $500 ->  50,280 levels,  6.54 Mbit
-  --
-  -- A price at or above this is not representable. price_storage must reject it
-  -- rather than let it wrap, because an unchecked price still produces a
-  -- plausible index - just the wrong one.
+  -- Highest supported price, in cents, exclusive ($100.00). Sets the depth:
+  --   $20 -> 2,280 levels   $100 -> 10,280 levels   $500 -> 50,280 levels
+  -- Prices at or above the cap are not representable.
   constant C_LVL_MAX_CENT : positive := 10000;
 
   ------------------------------------------------------------------------------
-  -- The band table
-  --
-  -- lo_cent is inclusive; each band runs to the start of the next, and the last
-  -- runs to C_LVL_MAX_CENT. Ticks are in tenths of a cent so the table reads
-  -- like the published schedule and stays independent of C_PX_PER_CENT.
-  --
-  -- Bands must be listed in ascending price order with strictly increasing
-  -- lo_cent, and each band's width must divide evenly by its tick. Both are
-  -- asserted in level_array.
+  -- The band table. Ascending lo_cent (inclusive); each band runs to the next,
+  -- the last to C_LVL_MAX_CENT. Ticks in tenths of a cent. Band widths must
+  -- divide evenly by their tick (asserted in level_array).
   ------------------------------------------------------------------------------
   type t_band is record
     lo_cent : natural;   -- inclusive lower bound, cents
@@ -144,8 +60,7 @@ package level_cfg_pkg is
   );
 
   ------------------------------------------------------------------------------
-  -- Derived band map. Computed at elaboration from the table above - nothing
-  -- below is hand-entered.
+  -- Derived band map (computed at elaboration)
   ------------------------------------------------------------------------------
   type t_band_map is record
     lo_px   : natural;   -- inclusive, price units
@@ -201,11 +116,9 @@ end package body level_cfg_pkg;
 
 
 --------------------------------------------------------------------------------
--- level_band_pkg
---
--- The derived band map. Separate from level_cfg_pkg only so that package's body
--- is fully elaborated before build_band_map is called - a package may not use
--- its own body's function to build its own header constants.
+-- Package     : level_band_pkg
+-- Description : The derived band map, built from level_cfg_pkg after its body
+--               has elaborated.
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -218,59 +131,26 @@ package level_band_pkg is
 
   constant C_BAND_MAP : t_band_map_table := build_band_map;
 
-  -- Total legal prices, i.e. levels actually used.
+  -- Total legal prices (levels actually used)
   constant C_LVL_LEVELS : positive :=
     C_BAND_MAP(C_NUM_BANDS - 1).base + C_BAND_MAP(C_NUM_BANDS - 1).n_lvl;
 
-  -- Highest representable price, exclusive.
+  -- Highest representable price, exclusive
   constant C_LVL_MAX_PX : positive := C_LVL_MAX_CENT * C_PX_PER_CENT;
 
 end package level_band_pkg;
 
 
 --------------------------------------------------------------------------------
--- level_pkg
---
--- Table geometry, slot layout, and the price <-> index map.
---
--- SLOT LAYOUT
---
---    MSB                                                    LSB
---   +------+---------------------------+--------------------+
---   | side |            qty            |       price        |
---   +------+---------------------------+--------------------+
---    C_LVL_SIDE_W        C_LVL_QTY_W        C_LVL_PRICE_W
---
--- Price is stored rather than reconstructed. Since the map is bijective the
--- price is strictly redundant with the index, so this is a latency trade: it
--- keeps index_price() off the publish path at the cost of C_LVL_PRICE_W bits
--- per level. Dropping it halves the memory and puts one constant multiply back
--- on that path - worth it at a high cap, probably not at $100.
---
--- Side is stored for the same reason it is not needed: it is redundant with the
--- table a slot lives in, so a mismatch is a free consistency check on the
--- aggregation logic. Set C_LVL_SIDE_W to 0 to drop it once the design is
--- trusted.
---
--- THERE IS NO VALID BIT
---
--- Deliberately. Occupancy lives in a per-side bitmap of flip-flops in
--- price_storage, one bit per level, not in the memory. That bitmap has to exist
--- anyway to drive the top-of-book priority encoder, and putting it in fabric
--- rather than RAM buys three things:
---
---   * The encoder answers "where is the best bid" without a memory access.
---   * A slot narrows by one bit.
---   * IT REMOVES THE INITIALISATION WALK. Block RAM contents after
---     configuration are part-dependent, so ordinarily nothing may assume the
---     memory starts cleared and the design must walk every address before
---     serving traffic. Flip-flops clear in one cycle. If the occupancy bit is
---     low the aggregation logic treats the level as qty zero and never reads
---     what the RAM holds, so the RAM never needs clearing at all.
---
--- The consequence is that this package's contents are meaningless without the
--- accompanying occupancy vector. A t_level read from a level whose bit is clear
--- is garbage, not an empty level.
+-- Package     : level_pkg
+-- Description : Level table geometry, slot layout, types and the
+--               price <-> index map.
+-- Notes       : - Slot (MSB..LSB): side | qty | price. Price is stored to keep
+--                 index_price() off the publish path; side is a redundant
+--                 consistency check (C_LVL_SIDE_W = 0 drops it).
+--               - No valid bit: occupancy is a per-side flip-flop bitmap in
+--                 price_storage, so the RAM never needs an init walk. A level
+--                 read while its occupancy bit is clear is garbage.
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -287,19 +167,11 @@ package level_pkg is
   -- CONFIGURATION - the remaining sweep knobs
   ------------------------------------------------------------------------------
 
-  -- Levels per group in the hierarchical top-of-book priority encoder, as
-  -- address bits.
-  --
-  -- A flat encoder across the depth will not close timing at any useful size.
-  -- Two levels of 2**this will. The second stage needs a mux of 2**this-bit
-  -- slices, which is where the area goes, so the two stages want to be roughly
-  -- equal - i.e. this near C_LVL_ADDR_W / 2.
-  --
-  -- Also sets the granularity the used depth rounds up to.
+  -- Levels per group in the two-stage top-of-book priority encoder, as address
+  -- bits (best near C_LVL_ADDR_W / 2). Also the used-depth rounding unit.
   constant C_LVL_GRP_W : positive := 5;
 
-  -- Independent level tables, one per side. Each is its own physical memory,
-  -- so both sides can be read in the same cycle. Area is linear in this.
+  -- Independent level tables, one per side (own physical memory each)
   constant C_NUM_SIDES : positive := 2;
 
   -- Slot fields. Setting C_LVL_SIDE_W to 0 drops the redundant side bit.
@@ -310,11 +182,8 @@ package level_pkg is
   -- "auto" | "block" | "distributed" | "ultra" | "registers"
   constant C_LVL_RAM_STYLE : string := "auto";
 
-  -- Extra output register on the level RAMs. Read latency becomes 2.
-  --
-  -- A design change, not a free knob: the forwarding comparator in the
-  -- aggregation path assumes the number of stages between a read being issued
-  -- and the matching write committing.
+  -- Extra output register on the level RAMs (read latency 2). A design
+  -- change: the aggregation forwarding logic assumes the latency.
   constant C_LVL_RAM_OUT_REG : boolean := false;
 
   ------------------------------------------------------------------------------
@@ -322,26 +191,22 @@ package level_pkg is
   ------------------------------------------------------------------------------
   constant C_LVL_GRP : positive := 2 ** C_LVL_GRP_W;
 
-  -- Used depth, rounded up to a whole number of encoder groups. Not a power of
-  -- two: nothing truncates a price any more, so the depth is free to be
-  -- whatever the band map needs. Rounding 10,280 up to 16,384 would waste 37%.
+  -- Used depth, rounded up to a whole number of encoder groups (not a power
+  -- of two)
   constant C_LVL_USED : positive :=
     ((C_LVL_LEVELS + C_LVL_GRP - 1) / C_LVL_GRP) * C_LVL_GRP;
 
   constant C_LVL_NUM_GRP : positive := C_LVL_USED / C_LVL_GRP;
 
-  -- Address width, and the depth that width actually allocates. ram_sdp builds
-  -- 2**G_ADDR_W words, so slots between C_LVL_USED and C_LVL_DEPTH are
-  -- addressable but never written. See the note in level_array on reclaiming
-  -- them.
+  -- Address width and allocated depth (slots C_LVL_USED..C_LVL_DEPTH-1 are
+  -- never written)
   constant C_LVL_ADDR_W : positive := natural(ceil(log2(real(C_LVL_USED))));
 
   constant C_LVL_DEPTH : positive := 2 ** C_LVL_ADDR_W;
 
   constant C_LEVEL_W : positive := C_LVL_SIDE_W + C_LVL_QTY_W + C_LVL_PRICE_W;
 
-  -- Bits needed to name one side. maximum() guards the single-table case, where
-  -- log2 would give 0 and produce an illegal null vector.
+  -- Bits needed to name one side (maximum() avoids a null vector)
   constant C_LVL_SEL_W : positive :=
     maximum(1, natural(ceil(log2(real(C_NUM_SIDES)))));
 
@@ -380,8 +245,7 @@ package level_pkg is
   subtype LVL_PRICE_RANGE is integer range C_LVL_PRICE_HI downto C_LVL_PRICE_LO;
   subtype LVL_ALL_RANGE   is integer range C_LEVEL_W - 1 downto 0;
 
-  -- qty and price together, dropping the side bit. What a write-back carries
-  -- when the side is already implied by wsel.
+  -- qty and price, dropping the side bit (side implied by wsel)
   subtype LVL_PAYLOAD_RANGE is integer range C_LVL_QTY_HI downto 0;
 
   ------------------------------------------------------------------------------
@@ -394,16 +258,12 @@ package level_pkg is
   subtype t_lvl_qty_u is unsigned(C_LVL_QTY_W - 1 downto 0);
   subtype t_lvl_price is std_logic_vector(C_LVL_PRICE_W - 1 downto 0);
 
-  -- Occupancy. One bit per USED level, held in flip-flops by price_storage, not
-  -- in the memory. Sized to C_LVL_USED rather than C_LVL_DEPTH so the priority
-  -- encoder never scans slots the band map cannot produce.
+  -- Occupancy: one flip-flop per used level, held in price_storage
   subtype t_lvl_occ is std_logic_vector(C_LVL_USED - 1 downto 0);
 
   type t_lvl_occ_set is array (0 to C_NUM_SIDES - 1) of t_lvl_occ;
 
-  -- One read address and one read result per side. The level within a side is
-  -- selected by the address, so the storage is (side)(level) with the second
-  -- index carried on t_lvl_addr rather than as an array dimension.
+  -- One read address and one read result per side
   type t_lvl_addr_set is array (0 to C_NUM_SIDES - 1) of t_lvl_addr;
   type t_level_set    is array (0 to C_NUM_SIDES - 1) of t_level;
 
@@ -413,40 +273,16 @@ package level_pkg is
   constant C_LEVEL_EMPTY : t_level := (others => '0');
 
   ------------------------------------------------------------------------------
-  -- Price <-> index map
-  --
-  -- px_index is combinational: C_NUM_BANDS range compares feeding a mux, with
-  -- one division by a CONSTANT divisor per band. Constant division synthesises
-  -- to a multiply by reciprocal, not a divider - but it is still the deepest
-  -- logic on the input path, so register it in price_storage rather than
-  -- letting it merge into the RAM address path.
-  --
-  -- EVERY PRICE IS ASSUMED LEGAL. There is no validity check here and none in
-  -- price_storage: whatever arrives is mapped and written. Two consequences
-  -- worth knowing, both silent:
-  --
-  --   out of range   a price matching no band falls through px_index's loop
-  --                  and returns 0, so it aggregates into level 0 - a real
-  --                  level at price 0 - rather than being rejected
-  --
-  --   off tick       the index is a truncating division by the band tick, so
-  --                  two prices inside one tick share a level and
-  --                  index_price no longer recovers which was meant
-  --
-  -- Neither can happen while the feed only carries in-range, on-tick prices.
-  -- A range and tick check belongs in price_storage if that stops holding.
-  --
-  -- px_index takes an unconstrained vector so it accepts a price of any width
-  -- without the caller resizing.
+  -- Price <-> index map. px_index is combinational (band compares + constant
+  -- division); register it before the RAM address path.
+  -- Every price is assumed legal: out-of-range maps to level 0, off-tick
+  -- prices truncate to their tick's level.
   ------------------------------------------------------------------------------
   function px_index (price : std_logic_vector) return t_lvl_addr;
   function index_price (idx : t_lvl_addr) return t_lvl_price;
 
   ------------------------------------------------------------------------------
-  -- Slot accessors
-  --
-  -- Used instead of open-coded bit ranges so the layout can change in one
-  -- place. Purely combinational rewiring - no logic cost.
+  -- Slot accessors (use instead of open-coded bit ranges)
   ------------------------------------------------------------------------------
   function make_level (side : std_logic;
                        qty  : t_lvl_qty;
@@ -457,12 +293,10 @@ package level_pkg is
   function level_qty_u (l : t_level) return t_lvl_qty_u;
   function level_price (l : t_level) return t_lvl_price;
 
-  -- True when the slot's stored side matches the table it was read from. The
-  -- side field is redundant by construction, so this can only fail if the
-  -- aggregation logic wrote to the wrong table - which is what it is for.
+  -- True when the slot's stored side matches the table it was read from
   function level_side_ok (l : t_level; side : std_logic) return boolean;
 
-  -- Human-readable geometry, for a report line at the top of a simulation.
+  -- Human-readable geometry, for a simulation report line
   function band_map_string return string;
   function level_geometry_string return string;
 
@@ -472,9 +306,8 @@ end package level_pkg;
 package body level_pkg is
 
   ------------------------------------------------------------------------------
-  -- Worked in unsigned throughout rather than converting to integer: a 32-bit
-  -- price exceeds integer'high, so to_integer would overflow in simulation on
-  -- exactly the malformed input these are meant to reject.
+  -- Price -> level index. Unsigned throughout (a 32-bit price would
+  -- overflow integer).
   ------------------------------------------------------------------------------
   function px_index (price : std_logic_vector) return t_lvl_addr is
     variable p : unsigned(price'length - 1 downto 0);
@@ -495,6 +328,8 @@ package body level_pkg is
   end function;
 
   ------------------------------------------------------------------------------
+  -- Level index -> price
+  ------------------------------------------------------------------------------
   function index_price (idx : t_lvl_addr) return t_lvl_price is
     variable i : unsigned(C_LVL_ADDR_W - 1 downto 0);
     variable p : unsigned(C_LVL_PRICE_W - 1 downto 0) := (others => '0');
@@ -514,6 +349,8 @@ package body level_pkg is
     return std_logic_vector(p);
   end function;
 
+  ------------------------------------------------------------------------------
+  -- Build a slot from its fields
   ------------------------------------------------------------------------------
   function make_level (side : std_logic;
                        qty  : t_lvl_qty;
@@ -560,6 +397,8 @@ package body level_pkg is
     return l(C_LVL_SIDE_BIT) = side;
   end function;
 
+  ------------------------------------------------------------------------------
+  -- Band map report string
   ------------------------------------------------------------------------------
   function band_map_string return string is
   begin

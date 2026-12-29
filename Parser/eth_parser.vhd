@@ -1,39 +1,15 @@
 --------------------------------------------------------------------------------
--- eth_parser
---
--- Stage 1 of the market-data header parser pipeline.
--- Ethernet II header extraction with optional single 802.1Q tag.
---
---   AXI-Stream slave in  -> AXI-Stream master out (one register stage, data
---                           unmodified)
---   Flat registered field bus out, C_ETH_FIELDS_W bits
---
--- Throughput: exactly one 8-byte beat per cycle. No buffering, no elastic
--- storage, no multi-cycle processing of any beat. s_axis_tready is tied high.
---
--- Byte lane convention (standard AXI4-Stream):
---   byte 0 of the frame (first on the wire) is tdata(7 downto 0)
---   byte 7                                   is tdata(63 downto 56)
---
--- Header layout, untagged:
---   bytes  0..5   dst MAC          -> beat 0
---   bytes  6..11  src MAC          -> beat 0 (hi 2) + beat 1 (lo 4)
---   bytes 12..13  ethertype        -> beat 1
---
--- Header layout, single 802.1Q tag:
---   bytes 12..13  TPID (0x8100)    -> beat 1
---   bytes 14..15  TCI              -> beat 1
---   bytes 16..17  ethertype        -> beat 2
---
--- Header completes on beat 1 (untagged) or beat 2 (tagged). Field values are
--- held from completion until the first beat of the next packet, so they are
--- valid alongside tlast.
---
--- Error policy: informational only. Nothing is dropped, stalled, gated or
--- modified on the data path. A short frame that ends before the header
--- completes sets eth_hdr_truncated on the field bus and is forwarded intact.
---
--- VHDL-2008
+-- File        : eth_parser.vhd
+-- Entity      : eth_parser
+-- Description : Parser stage 1. Extracts the Ethernet II header (optional
+--               single 802.1Q tag) onto a registered field bus while passing
+--               the AXI-Stream data through one register stage, unmodified.
+-- Notes       : - One 8-byte beat per cycle; s_axis_tready tied high.
+--               - Header completes on beat 1 (untagged) or beat 2 (tagged);
+--                 fields hold until the next packet's first beat.
+--               - Errors are informational only: a frame ending before the
+--                 header completes sets eth_hdr_truncated.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -44,29 +20,34 @@ use work.eth_parser_pkg.all;
 
 entity eth_parser is
   generic (
-    -- TPID matched to detect a VLAN tag. 0x8100 is the C-tag. Set to 0x88A8
-    -- for an S-tag deployment. QinQ (two stacked tags) is NOT supported.
+    -- VLAN TPID: 0x8100 (C-tag) or 0x88A8 (S-tag). QinQ not supported.
     G_TPID : std_logic_vector(15 downto 0) := x"8100"
   );
   port (
     clk    : in  std_logic;
     resetn : in  std_logic;                        -- synchronous, active low
 
-    -- AXI-Stream slave -------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream slave
+    ----------------------------------------------------------------------------
     s_axis_tdata   : in  std_logic_vector(63 downto 0);
     s_axis_tkeep   : in  std_logic_vector(7 downto 0);
     s_axis_tvalid  : in  std_logic;
     s_axis_tready  : out std_logic;                -- tied high, never stalls
     s_axis_tlast   : in  std_logic;
 
-    -- AXI-Stream master ------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- AXI-Stream master
+    ----------------------------------------------------------------------------
     m_axis_tdata   : out std_logic_vector(63 downto 0);
     m_axis_tkeep   : out std_logic_vector(7 downto 0);
     m_axis_tvalid  : out std_logic;
     m_axis_tready  : in  std_logic;                -- UNUSED, see note below
     m_axis_tlast   : out std_logic;
 
-    -- Field bus --------------------------------------------------------------
+    ----------------------------------------------------------------------------
+    -- Field bus
+    ----------------------------------------------------------------------------
     m_fields       : out std_logic_vector(C_ETH_FIELDS_W-1 downto 0);
     m_fields_valid : out std_logic                 -- 1-cycle pulse on complete
   );
@@ -110,22 +91,18 @@ architecture rtl of eth_parser is
 begin
 
   ------------------------------------------------------------------------------
-  -- Backpressure: parsers never stall. m_axis_tready is deliberately ignored;
-  -- the order book engine handles backpressure downstream. Expect an unused
-  -- port warning from synthesis.
+  -- Backpressure: parsers never stall; m_axis_tready is deliberately ignored
   ------------------------------------------------------------------------------
   s_axis_tready <= '1';
 
   ------------------------------------------------------------------------------
-  -- VLAN detect. 16-bit equality on bytes 12..13, meaningful on beat 1 only.
-  -- One compare plus one mux level, so this does not gate timing.
+  -- VLAN detect: TPID compare on bytes 12..13 (meaningful on beat 1 only)
   ------------------------------------------------------------------------------
   tpid_c    <= bsel(s_axis_tdata, 4) & bsel(s_axis_tdata, 5);
   is_vlan_c <= '1' when tpid_c = G_TPID else '0';
 
   ------------------------------------------------------------------------------
-  -- Data path: straight passthrough, one register stage. Matches the single
-  -- register stage on the field bus so the two stay aligned through the chain.
+  -- Data path: passthrough, one register stage (aligned with the field bus)
   ------------------------------------------------------------------------------
   p_datapath : process (clk)
   begin

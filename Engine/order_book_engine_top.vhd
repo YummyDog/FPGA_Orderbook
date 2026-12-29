@@ -1,55 +1,21 @@
 --------------------------------------------------------------------------------
--- order_book_engine_top
---
--- Structural top for the ASX ITCH order book engine.
---
---   msg_fields -> book_input_stage -> order_fifo -> order_book -> price_storage
---                                                       |              |
---                                                   ram_array      level_array
---
--- Nothing but wiring lives here. Geometry comes from ram_pkg and level_pkg, so
--- the memories take no generics.
---
--- The slave port is one decoded message per cycle in the C_FLD_* layout from
--- itch_parser_pkg - no beats, no assembly, no handshake. book_input_stage
--- normalises it and emits a one-cycle command pulse; order_fifo absorbs that,
--- since its s_tready is hardwired high.
---
--- Note the dependency direction: the engine now uses itch_parser_pkg, for
--- C_MSG_FIELDS_W and the field offsets. That is the price of deleting the
--- second decoder - the message layout is defined in exactly one place and the
--- engine reads it from there.
---
--- price_storage does not drive its status or top-of-book outputs yet; those
--- ports are brought out regardless so the interface does not change when it
--- does.
---
--- TIMESTAMPING
---
--- Four event sources are stamped from one free-running counter and merged
--- into time_event_fifo. Its output leaves on ev_valid / ev_ready / ev_payload
--- for the TX framer.
---
---   source  valid              op                   data (64 bits)  side
---   price   lvl_we             price_storage ts_op  qty & price     ps ts_side
---   order   order_book ts_en   order_book ts_op     order_id        ob ts_side
---   input   in_tvalid          in_op                order_id        in_side
---   fifo    order_fifo ts_en   cmd_op               order_id        cmd_side
---
--- Op is t_book_op'pos: ADD "00", EXEC "01", REPLACE "10", DELETE "11".
---
---   ev_payload (MSB first): event_type(2) op(2) data(64) side(1) ts(18)
---
--- The payload is also decoded back into ev_type / ev_op / ev_data / ev_side /
--- ev_ts. Those are internal signals for viewing in simulation and drive
--- nothing. ev_data is 65 bits, data & side, with side in bit 0.
---
--- ev_ready comes from the TX framer, which is busy for a whole frame per
--- event, so an event now sits on the output until it is taken. Nothing pushes
--- back into the book: time_event_fifo has no ready on its inputs, and does not
--- handle overflow.
---
--- VHDL-2008
+-- File        : order_book_engine_top.vhd
+-- Entity      : order_book_engine_top
+-- Description : Structural top for the ASX ITCH order book engine:
+--                 msg_fields -> book_input_stage -> order_fifo -> order_book
+--                   -> price_storage   (memories: ram_array, level_array)
+--               plus timestamped event capture into time_event_fifo.
+-- Notes       : - Slave is one decoded message per cycle (C_FLD_* layout from
+--                 itch_parser_pkg), no handshake.
+--               - Event sources: price (level write), order (first table
+--                 write), input (command pulse), fifo (master handshake).
+--                 Op = t_book_op'pos: ADD "00", EXEC "01", REPLACE "10",
+--                 DELETE "11".
+--               - ev_payload (MSB first): event_type(2) op(2) data(64) side(1)
+--                 ts(18). ev_type/op/data/side/ts are simulation-only decodes.
+--               - Nothing pushes back into the book; time_event_fifo does not
+--                 handle overflow.
+-- Standard    : VHDL-2008
 --------------------------------------------------------------------------------
 
 library ieee;
@@ -104,8 +70,7 @@ entity order_book_engine_top is
 
     ----------------------------------------------------------------------------
     -- Master: timestamp event stream, to the TX framer
-    --
-    -- payload (MSB first): event_type(2) op(2) data(64) side(1) ts(18)
+    -- (MSB first): event_type(2) op(2) data(64) side(1) ts(18)
     ----------------------------------------------------------------------------
     ev_valid      : out   std_logic;
     ev_ready      : in    std_logic;
@@ -128,8 +93,7 @@ architecture rtl of order_book_engine_top is
 
   ------------------------------------------------------------------------------
   -- book_input_stage -> order_fifo
-  --
-  -- in_tvalid is a one-cycle pulse. There is no ready in this direction.
+  -- (in_tvalid is a one-cycle pulse, no ready)
   ------------------------------------------------------------------------------
   signal in_tvalid   : std_logic;
   signal in_op       : t_book_op;
@@ -192,9 +156,7 @@ architecture rtl of order_book_engine_top is
 
   ------------------------------------------------------------------------------
   -- Timestamping
-  --
-  -- C_TS_W must match the 18-bit timestamp port on time_event_fifo, and the
-  -- field positions below must match its m_payload layout.
+  -- (C_TS_W and the field positions must match time_event_fifo)
   ------------------------------------------------------------------------------
   constant C_TS_W     : positive := 18;
   constant C_EV_DEPTH : positive := 32;   -- power of two, >= 8
@@ -287,10 +249,8 @@ begin
     );
 
   ------------------------------------------------------------------------------
-  -- Elastic buffer. Also the unsigned/signed to std_logic_vector cast point.
-  --
-  -- The command pulse has nowhere to wait, so the FIFO taking it every cycle is
-  -- what makes the stage above safe. Checked rather than assumed.
+  -- Elastic buffer and unsigned/signed -> std_logic_vector cast point
+  -- (the FIFO accepts every cycle, so the pulse above is safe)
   ------------------------------------------------------------------------------
   u_order_fifo : entity work.order_fifo
     generic map (
@@ -396,10 +356,8 @@ begin
     );
 
   ------------------------------------------------------------------------------
-  -- Price level aggregation.
-  --
-  -- G_NUM_LEVELS is set from C_LVL_DEPTH so the port widths derived from it
-  -- match t_lvl_addr; the default of 1024 does not.
+  -- Price level aggregation
+  -- (G_NUM_LEVELS from C_LVL_DEPTH so port widths match t_lvl_addr)
   ------------------------------------------------------------------------------
   u_price_storage : entity work.price_storage
     generic map (
@@ -531,8 +489,7 @@ begin
   ev_valid   <= ev_valid_i;
   ev_payload <= ev_payload_i;
 
-  -- Decode, for the waveform. An event is on these while ev_valid is high, and
-  -- is taken on the cycle ev_valid and ev_ready are both high.
+  -- Decode, for the waveform. Valid while ev_valid is high.
   ev_type <= ev_payload_i(EV_TYPE_RANGE);
   ev_op   <= ev_payload_i(EV_OP_RANGE);
   ev_data <= ev_payload_i(EV_DATA_RANGE);
