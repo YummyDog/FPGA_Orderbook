@@ -22,13 +22,6 @@ Supported messages: Add (`A`), Executed (`E`), Replace (`U`) and Delete (`D`).
 - Python for test inputs, models and the software interface
 - Vivado for synthesis, implementation and debugging
 
-## Limitations
-
-- In hardware testing, some packets do not reach the parser. The cause is likely in the XGMII to AXI-Stream module.
-- Missed packets are not re-requested.
-- Best bid/ask and order book position are not output.
-- Price indexing assumes a maximum price of $100.
-
 ## Acknowledgements
 
 The order hashtables are heavily inspired by Adam Walker's [Building a Networked Key-Value-Store on an FPGA](https://adamwalker.github.io/Building-FPGA-KVS/).
