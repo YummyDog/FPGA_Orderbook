@@ -33,7 +33,7 @@ Supported messages: Add (`A`), Executed (`E`), Replace (`U`) and Delete (`D`).
 
 The order hashtables are heavily inspired by Adam Walker's [Building a Networked Key-Value-Store on an FPGA](https://adamwalker.github.io/Building-FPGA-KVS/).
 
-Thanks to my supervisor, Dr Hao Zhang.
+Special Thanks to my supervisor, Dr Hao Zhang, for providing me the hardware for this project.
 
 ## Author
 
